@@ -3,6 +3,7 @@ import { Users, CheckCircle2, PlusCircle } from 'lucide-vue-next'
 import DraggablePanel from './DraggablePanel.vue'
 import { useOfficeStore } from '@/stores/officeStore'
 import { formatRelativeTime } from '@/utils/format'
+import { useI18n } from '@/i18n'
 
 defineProps<{
   panelId: string
@@ -10,12 +11,12 @@ defineProps<{
 }>()
 
 const store = useOfficeStore()
+const { t } = useI18n()
 </script>
 
 <template>
   <DraggablePanel
-    title="Meeting Room — Multi-Agent Sync"
-    subtitle="Live lead -> sub-agent collaboration sessions"
+    :title="t('meetingTitle')"
     :width="500"
     :initial-x="200"
     :initial-y="90"
@@ -29,9 +30,9 @@ const store = useOfficeStore()
 
     <div class="space-y-3 text-xs">
       <div v-if="store.meetings.length === 0" class="rounded-xl border border-dashed border-slate-300 p-6 text-center">
-        <p class="font-semibold text-slate-700">No active collaboration meetings</p>
+        <p class="font-semibold text-slate-700">{{ t('noMeetingsTitle') }}</p>
         <p class="mt-1 text-[11px] text-slate-500">
-          Dispatch a task with one or more sub-tasks to automatically gather lead and sub-agents around the 3D conference table.
+          {{ t('noMeetingsDesc') }}
         </p>
         <button
           type="button"
@@ -39,7 +40,7 @@ const store = useOfficeStore()
           @click="store.openPanel('taskDispatch')"
         >
           <PlusCircle class="h-3.5 w-3.5" />
-          <span>Start Collaborative Task</span>
+          <span>{{ t('btnStartCollab') }}</span>
         </button>
       </div>
 
@@ -57,11 +58,11 @@ const store = useOfficeStore()
                 class="rounded-full px-2 py-0.5 text-[10px] font-bold uppercase"
                 :class="m.active ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-200 text-slate-600'"
               >
-                {{ m.active ? m.stage : 'Ended' }}
+                {{ m.active ? m.stage : t('meetingEnded') }}
               </span>
             </div>
             <div class="mt-1 text-[11px] text-slate-500">
-              Updated {{ formatRelativeTime(m.updatedAt, store.nowMs) }}
+              {{ t('updatedAt', { time: formatRelativeTime(m.updatedAt, store.nowMs) }) }}
             </div>
           </div>
 
@@ -72,7 +73,7 @@ const store = useOfficeStore()
             @click="store.endMeeting(m.id)"
           >
             <CheckCircle2 class="h-3 w-3" />
-            <span>End</span>
+            <span>{{ t('btnEndMeeting') }}</span>
           </button>
         </div>
 
@@ -82,7 +83,7 @@ const store = useOfficeStore()
             class="rounded-lg bg-sky-100 px-2 py-0.5 text-[11px] font-semibold text-sky-800 hover:bg-sky-200"
             @click="store.openPanel('agent', { targetId: m.leadAgentId })"
           >
-            Lead: {{ store.agentById(m.leadAgentId)?.name ?? m.leadAgentId }}
+            {{ t('meetingLeadPrefix') }}{{ store.agentById(m.leadAgentId)?.name ?? m.leadAgentId }}
           </button>
           <span class="text-slate-400">→</span>
           <button

@@ -1,5 +1,8 @@
 <script setup lang="ts">
 import { Compass, MousePointerClick, Keyboard, X } from 'lucide-vue-next'
+import { useI18n } from '@/i18n'
+
+const { t } = useI18n()
 
 defineEmits<{
   (e: 'dismiss'): void
@@ -17,14 +20,14 @@ defineEmits<{
           <Compass class="h-4 w-4" />
         </div>
         <div>
-          <h3 class="text-xs font-bold tracking-wide text-slate-900 uppercase">Office Controls</h3>
-          <p class="text-[11px] text-slate-500">Explore your 3D AI dev studio</p>
+          <h3 class="text-xs font-bold tracking-wide text-slate-900 uppercase">{{ t('controlsTitle') }}</h3>
+          <p class="text-[11px] text-slate-500">{{ t('controlsSubtitle') }}</p>
         </div>
       </div>
       <button
         type="button"
         class="rounded-lg p-1 text-slate-400 transition hover:bg-slate-200/70 hover:text-slate-700"
-        title="Dismiss"
+        :title="t('close')"
         @click="$emit('dismiss')"
       >
         <X class="h-4 w-4" />
@@ -35,18 +38,18 @@ defineEmits<{
       <div class="flex items-start gap-2 rounded-xl bg-white/60 px-2.5 py-2">
         <Keyboard class="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-600" />
         <div class="space-y-0.5">
-          <div><kbd class="rounded bg-slate-200/90 px-1.5 py-0.5 font-mono text-[10px] font-semibold">W A S D</kbd> Walk around the office</div>
-          <div><kbd class="rounded bg-slate-200/90 px-1.5 py-0.5 font-mono text-[10px] font-semibold">Shift</kbd> Sprint · <kbd class="rounded bg-slate-200/90 px-1.5 py-0.5 font-mono text-[10px] font-semibold">Space</kbd> Jump</div>
-          <div><kbd class="rounded bg-slate-200/90 px-1.5 py-0.5 font-mono text-[10px] font-semibold">E</kbd> Interact · <kbd class="rounded bg-slate-200/90 px-1.5 py-0.5 font-mono text-[10px] font-semibold">M</kbd> Mouse Look (<kbd class="rounded bg-slate-200/90 px-1 py-0.5 font-mono text-[10px]">Esc</kbd> release)</div>
+          <div><kbd class="rounded bg-slate-200/90 px-1.5 py-0.5 font-mono text-[10px] font-semibold">W A S D</kbd> {{ t('controlsWalk') }}</div>
+          <div><kbd class="rounded bg-slate-200/90 px-1.5 py-0.5 font-mono text-[10px] font-semibold">Shift</kbd> {{ t('controlsSprint') }} · <kbd class="rounded bg-slate-200/90 px-1.5 py-0.5 font-mono text-[10px] font-semibold">Space</kbd> {{ t('controlsJump') }}</div>
+          <div><kbd class="rounded bg-slate-200/90 px-1.5 py-0.5 font-mono text-[10px] font-semibold">E</kbd> {{ t('controlsInteract') }} · <kbd class="rounded bg-slate-200/90 px-1.5 py-0.5 font-mono text-[10px] font-semibold">M</kbd> {{ t('controlsMouseLook') }} (<kbd class="rounded bg-slate-200/90 px-1 py-0.5 font-mono text-[10px]">Esc</kbd> {{ t('controlsEscRelease') }})</div>
         </div>
       </div>
 
       <div class="flex items-start gap-2 rounded-xl bg-white/60 px-2.5 py-2">
         <MousePointerClick class="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600" />
         <div class="space-y-0.5">
-          <div><strong>Drag</strong> anywhere to orbit camera · <strong>Scroll</strong> to zoom</div>
-          <div><strong>Click</strong> any Agent, Project Pod, PM Office, or Task Board to inspect</div>
-          <div><strong>Double-click</strong> floor to walk there automatically</div>
+          <div>{{ t('controlsDragOrbit') }}</div>
+          <div>{{ t('controlsClickInspect') }}</div>
+          <div>{{ t('controlsDoubleClickMove') }}</div>
         </div>
       </div>
     </div>
@@ -56,7 +59,7 @@ defineEmits<{
       class="mt-3 w-full rounded-xl bg-slate-900 py-1.5 text-xs font-semibold text-white transition hover:bg-slate-800"
       @click="$emit('dismiss')"
     >
-      Got it, let's explore!
+      {{ t('controlsGotIt') }}
     </button>
   </div>
 </template>

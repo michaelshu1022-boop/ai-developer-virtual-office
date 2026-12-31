@@ -24,6 +24,7 @@ export interface AdapterTaskContext {
 export interface AdapterTaskResult {
   success: boolean;
   summary: string;
+  assistantReply?: string;
   errorMessage?: string;
   sessionId?: string | null;
   cancelled?: boolean;

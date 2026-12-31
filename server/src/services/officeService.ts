@@ -6,6 +6,7 @@ import type {
   Agent,
   CreateAgentInput,
   CreateProjectInput,
+  ModelsResponse,
   OfficeAlert,
   OfficeOverview,
   OfficeSettings,
@@ -214,6 +215,49 @@ export class OfficeService {
     this.cachedAdapters = await this.adapters.discoverAll();
     this.lastDiscoveryAt = now;
     return this.cachedAdapters;
+  }
+
+  public async getAvailableModels(): Promise<ModelsResponse> {
+    const adapters = await this.discoverAdapters(false);
+    const ag = adapters.find((a) => a.adapterType === 'antigravity');
+    const antigravityAvailable = Boolean(ag?.available);
+    return {
+      antigravityAvailable,
+      models: [
+        {
+          id: 'auto',
+          label: '当前默认模型',
+          tier: 'auto',
+          provider: 'antigravity',
+          available: antigravityAvailable,
+        },
+        {
+          id: 'pro',
+          label: 'Gemini Pro (Antigravity)',
+          tier: 'pro',
+          provider: 'antigravity',
+          available: antigravityAvailable,
+        },
+        {
+          id: 'flash',
+          label: 'Gemini Flash (Antigravity)',
+          tier: 'flash',
+          provider: 'antigravity',
+          available: antigravityAvailable,
+        },
+        {
+          id: 'flash_lite',
+          label: 'Gemini Flash Lite (Antigravity)',
+          tier: 'flash_lite',
+          provider: 'antigravity',
+          available: antigravityAvailable,
+        },
+      ],
+      logLocations: {
+        dbPath: this.db.dbPath,
+        devLogPath: process.env.OFFICE_DEV_LOG_PATH || '/tmp/office-server.log',
+      },
+    };
   }
 
   public async getOverview(forceAdapterRefresh = false): Promise<OfficeOverview> {

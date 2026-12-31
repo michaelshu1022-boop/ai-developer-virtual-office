@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { Kanban, PlusCircle, Play, Square, RotateCcw, Trash2, Copy, CheckCircle2 } from 'lucide-vue-next'
+import { Kanban, PlusCircle, Play, Square, RotateCcw, Trash2, Copy, CheckCircle2, MessageSquare } from 'lucide-vue-next'
 import type { Task, TaskStatus } from '@shared/types'
 import DraggablePanel from './DraggablePanel.vue'
 import { useOfficeStore } from '@/stores/officeStore'
-import { PRIORITY_META, TASK_STATUS_META } from '@/utils/format'
+import { PRIORITY_META, getModelLabel, getPriorityLabel, getTaskStatusLabel } from '@/utils/format'
+import { useI18n } from '@/i18n'
 
 defineProps<{
   panelId: string
@@ -12,6 +13,7 @@ defineProps<{
 }>()
 
 const store = useOfficeStore()
+const { t } = useI18n()
 const filterProjectId = ref('')
 const filterAgentId = ref('')
 
@@ -19,9 +21,9 @@ const columns: TaskStatus[] = ['pending', 'in_progress', 'review', 'completed', 
 
 const filteredTasks = computed(() =>
   store.tasks
-    .filter((t) => {
-      if (filterProjectId.value && t.projectId !== filterProjectId.value) return false
-      if (filterAgentId.value && t.agentId !== filterAgentId.value) return false
+    .filter((taskItem) => {
+      if (filterProjectId.value && taskItem.projectId !== filterProjectId.value) return false
+      if (filterAgentId.value && taskItem.agentId !== filterAgentId.value) return false
       return true
     })
     .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
@@ -49,7 +51,7 @@ watch(
 )
 
 function tasksForColumn(status: TaskStatus) {
-  return filteredTasks.value.filter((t) => t.status === status)
+  return filteredTasks.value.filter((taskItem) => taskItem.status === status)
 }
 
 async function copyInboxPrompt(task: Task) {
@@ -67,9 +69,13 @@ async function copyInboxPrompt(task: Task) {
 
   try {
     await navigator.clipboard.writeText(promptText)
-    store.pushLocalToast('success', '已复制到剪贴板', `可直接粘贴到当前 Antigravity 对话执行：${task.title}`)
+    store.pushLocalToast(
+      'success',
+      t('copyPromptSuccessTitle'),
+      t('copyPromptSuccessMsg', { title: task.title })
+    )
   } catch {
-    store.pushLocalToast('warning', '复制失败', '浏览器未授予剪贴板权限，请手动复制任务标题与描述。')
+    store.pushLocalToast('warning', t('copyPromptFailTitle'), t('copyPromptFailMsg'))
   }
 }
 
@@ -79,17 +85,16 @@ async function markInboxComplete(task: Task) {
       success: true,
       summary: 'Marked completed from Task Board',
     })
-    store.pushLocalToast('success', 'Task Completed', task.title)
+    store.pushLocalToast('success', t('toastTaskCompletedTitle'), task.title)
   } catch (err) {
-    store.pushLocalToast('error', 'Mark Complete Failed', err instanceof Error ? err.message : 'Error')
+    store.pushLocalToast('error', t('btnMarkComplete'), err instanceof Error ? err.message : 'Error')
   }
 }
 </script>
 
 <template>
   <DraggablePanel
-    title="Task Center — Live Kanban"
-    subtitle="Real-time task orchestration across all project agents"
+    :title="t('taskCenterTitle')"
     :width="920"
     :initial-x="64"
     :initial-y="72"
@@ -108,7 +113,7 @@ async function markInboxComplete(task: Task) {
         @click="store.openPanel('taskDispatch')"
       >
         <PlusCircle class="h-3.5 w-3.5" />
-        <span>New Task</span>
+        <span>{{ t('btnNewTask') }}</span>
       </button>
     </template>
 
@@ -119,7 +124,7 @@ async function markInboxComplete(task: Task) {
           v-model="filterProjectId"
           class="rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-sky-400"
         >
-          <option value="">All Projects ({{ store.projects.length }})</option>
+          <option value="">{{ t('allProjects', { count: store.projects.length }) }}</option>
           <option v-for="p in store.projects" :key="p.id" :value="p.id">{{ p.name }}</option>
         </select>
 
@@ -127,7 +132,7 @@ async function markInboxComplete(task: Task) {
           v-model="filterAgentId"
           class="rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-sky-400"
         >
-          <option value="">All Agents ({{ store.agents.length }})</option>
+          <option value="">{{ t('allAgents', { count: store.agents.length }) }}</option>
           <option v-for="a in store.agents" :key="a.id" :value="a.id">{{ a.name }}</option>
         </select>
 
@@ -137,11 +142,11 @@ async function markInboxComplete(task: Task) {
           class="rounded-xl bg-slate-100 px-2.5 py-1.5 text-[11px] font-semibold text-slate-600 hover:bg-slate-200"
           @click="clearFilters"
         >
-          Show All
+          {{ t('showAll') }}
         </button>
 
         <span class="ml-auto text-[11px] text-slate-500">
-          Showing {{ filteredTasks.length }} of {{ store.tasks.length }} task(s)
+          {{ t('showingTasks', { shown: filteredTasks.length, total: store.tasks.length }) }}
         </span>
       </div>
 
@@ -154,7 +159,7 @@ async function markInboxComplete(task: Task) {
         >
           <div class="mb-2 flex items-center justify-between px-1">
             <span class="text-[11px] font-bold tracking-wide text-slate-700 uppercase">
-              {{ TASK_STATUS_META[col].label }}
+              {{ getTaskStatusLabel(col) }}
             </span>
             <span class="rounded-full bg-white px-1.5 py-0.5 text-[10px] font-bold text-slate-600 shadow-xs">
               {{ tasksForColumn(col).length }}
@@ -173,7 +178,7 @@ async function markInboxComplete(task: Task) {
                   class="shrink-0 rounded border px-1.5 py-0.2 text-[9px]"
                   :class="PRIORITY_META[task.priority].badgeClass"
                 >
-                  {{ PRIORITY_META[task.priority].label }}
+                  {{ getPriorityLabel(task.priority) }}
                 </span>
               </div>
 
@@ -191,12 +196,13 @@ async function markInboxComplete(task: Task) {
                 </template>
               </div>
 
-              <!-- Execution Mode / Real Antigravity Session Badges -->
+              <!-- Execution Mode / Model / Real Antigravity Session Badges -->
               <div
                 v-if="
                   (task.dispatchMode === 'current_session_inbox' &&
                     (task.status === 'pending' || task.status === 'in_progress')) ||
-                  task.externalSessionId
+                  task.externalSessionId ||
+                  (task.model && task.model !== 'auto')
                 "
                 class="mt-1.5 flex flex-wrap items-center gap-1"
               >
@@ -207,14 +213,20 @@ async function markInboxComplete(task: Task) {
                   "
                   class="rounded-md border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[9px] font-bold text-indigo-700"
                 >
-                  📥 当前会话队列
+                  {{ t('badgeInboxQueue') }}
+                </span>
+                <span
+                  v-if="task.model && task.model !== 'auto'"
+                  class="rounded-md border border-slate-200 bg-slate-100 px-1.5 py-0.5 text-[9px] font-semibold text-slate-700"
+                >
+                  {{ getModelLabel(task.model) }}
                 </span>
                 <span
                   v-if="task.externalSessionId"
                   class="rounded-md border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 font-mono text-[9px] font-bold text-emerald-700"
-                  :title="`[Office] ${task.title} — Open in Antigravity sidebar`"
+                  :title="`[Office] ${task.title}`"
                 >
-                  AGY 会话: {{ task.externalSessionId.slice(0, 8) }}
+                  {{ t('badgeAgySession', { id: task.externalSessionId.slice(0, 8) }) }}
                 </span>
               </div>
 
@@ -226,6 +238,14 @@ async function markInboxComplete(task: Task) {
               </p>
 
               <div class="mt-2 flex flex-wrap items-center justify-end gap-1 border-t border-slate-100 pt-1.5">
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-0.5 rounded bg-indigo-600 px-2 py-0.5 text-[10px] font-semibold text-white transition hover:bg-indigo-700"
+                  @click="store.openPanel('aiChat', { targetId: task.id })"
+                >
+                  <MessageSquare class="h-2.5 w-2.5" />
+                  <span>{{ t('aiChatViewReply') }}</span>
+                </button>
                 <template
                   v-if="
                     task.dispatchMode === 'current_session_inbox' &&
@@ -235,20 +255,18 @@ async function markInboxComplete(task: Task) {
                   <button
                     type="button"
                     class="inline-flex items-center gap-0.5 rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700 hover:bg-indigo-100"
-                    title="Copy prompt for your active Antigravity conversation"
                     @click="copyInboxPrompt(task)"
                   >
                     <Copy class="h-2.5 w-2.5" />
-                    <span>复制给当前对话</span>
+                    <span>{{ t('btnCopyPrompt') }}</span>
                   </button>
                   <button
                     type="button"
                     class="inline-flex items-center gap-0.5 rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 hover:bg-emerald-100"
-                    title="Mark inbox task completed"
                     @click="markInboxComplete(task)"
                   >
                     <CheckCircle2 class="h-2.5 w-2.5" />
-                    <span>标记完成</span>
+                    <span>{{ t('btnMarkComplete') }}</span>
                   </button>
                 </template>
 
@@ -256,39 +274,36 @@ async function markInboxComplete(task: Task) {
                   v-if="task.status === 'pending' && task.dispatchMode !== 'current_session_inbox'"
                   type="button"
                   class="inline-flex items-center gap-0.5 rounded bg-sky-50 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700 hover:bg-sky-100"
-                  title="Dispatch now"
                   @click="store.dispatchTask(task.id)"
                 >
                   <Play class="h-2.5 w-2.5" />
-                  <span>Run</span>
+                  <span>{{ t('run') }}</span>
                 </button>
 
                 <button
                   v-if="task.status === 'in_progress' || task.status === 'review'"
                   type="button"
                   class="inline-flex items-center gap-0.5 rounded bg-rose-50 px-1.5 py-0.5 text-[10px] font-semibold text-rose-700 hover:bg-rose-100"
-                  title="Stop task"
                   @click="store.stopTask(task.id)"
                 >
                   <Square class="h-2.5 w-2.5" />
-                  <span>Stop</span>
+                  <span>{{ t('stop') }}</span>
                 </button>
 
                 <button
                   v-if="task.status === 'failed' || task.status === 'completed'"
                   type="button"
                   class="inline-flex items-center gap-0.5 rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 hover:bg-amber-100"
-                  title="Retry task"
                   @click="store.retryTask(task.id)"
                 >
                   <RotateCcw class="h-2.5 w-2.5" />
-                  <span>Retry</span>
+                  <span>{{ t('retry') }}</span>
                 </button>
 
                 <button
                   type="button"
                   class="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-rose-600"
-                  title="Delete task"
+                  :title="t('delete')"
                   @click="store.deleteTask(task.id)"
                 >
                   <Trash2 class="h-3 w-3" />

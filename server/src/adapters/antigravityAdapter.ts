@@ -1,5 +1,6 @@
-import { existsSync, statSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import type {
   AdapterDiscoveryResult,
   Agent,
@@ -108,6 +109,80 @@ function isUsableLocalProjectDir(candidatePath: string): boolean {
   } catch {
     return false;
   }
+}
+
+function extractTextFromTranscriptEntry(entry: Record<string, unknown>): string | null {
+  const role = String(entry.role ?? entry.author ?? entry.type ?? '').toLowerCase();
+  const isAssistant =
+    role === 'assistant' ||
+    role === 'model' ||
+    role === 'ai' ||
+    role === 'assistant_message';
+  if (!isAssistant) return null;
+
+  const extractString = (val: unknown): string => {
+    if (typeof val === 'string') return val.trim();
+    if (Array.isArray(val)) {
+      return val
+        .map((item) => {
+          if (typeof item === 'string') return item.trim();
+          if (item && typeof item === 'object') {
+            const obj = item as Record<string, unknown>;
+            if (typeof obj.text === 'string') return obj.text.trim();
+            if (typeof obj.content === 'string') return obj.content.trim();
+          }
+          return '';
+        })
+        .filter(Boolean)
+        .join('\n\n')
+        .trim();
+    }
+    if (val && typeof val === 'object') {
+      const obj = val as Record<string, unknown>;
+      if (typeof obj.content === 'string') return obj.content.trim();
+      if (typeof obj.text === 'string') return obj.text.trim();
+      if (Array.isArray(obj.parts)) return extractString(obj.parts);
+    }
+    return '';
+  };
+
+  for (const field of [entry.content, entry.text, entry.parts, entry.message, entry.response]) {
+    const text = extractString(field);
+    if (text.length > 0) return text;
+  }
+  return null;
+}
+
+function readLatestAssistantReplyFromTranscript(convId: string): string | null {
+  if (!/^[a-zA-Z0-9_-]{4,128}$/.test(convId)) return null;
+  try {
+    const transcriptPath = join(
+      homedir(),
+      '.gemini',
+      'antigravity',
+      'brain',
+      convId,
+      '.system_generated',
+      'logs',
+      'transcript.jsonl'
+    );
+    if (!existsSync(transcriptPath)) return null;
+    const raw = readFileSync(transcriptPath, 'utf8');
+    const slice = raw.length > 262_144 ? raw.slice(-262_144) : raw;
+    const lines = slice.split('\n').filter((l) => l.trim().length > 0);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      try {
+        const parsed = JSON.parse(lines[i]) as Record<string, unknown>;
+        const text = extractTextFromTranscriptEntry(parsed);
+        if (text) return text.slice(0, 24000);
+      } catch {
+        // skip partial/malformed jsonl line
+      }
+    }
+  } catch {
+    // read-only best effort
+  }
+  return null;
 }
 
 function extractVerifiedLocalPathFromSummary(text?: string | null): string | null {
@@ -581,12 +656,16 @@ export class AntigravityAdapter implements AgentAdapter {
         ctx.onLog
       );
 
+      const requestedModel = ctx.task.model?.trim();
+
       const createPayload: Record<string, unknown> = {
         title: `[Office] ${ctx.task.title}`,
         tags: ['virtual-office', ctx.task.projectId],
-        model: 'flash',
         prompt: [{ text: promptParts.join('\n') }],
       };
+      if (requestedModel && requestedModel !== 'auto') {
+        createPayload.model = requestedModel;
+      }
       const targetAgProjectId =
         ctx.antigravityProjectId?.trim() || process.env.ANTIGRAVITY_PROJECT_ID?.trim();
       if (targetAgProjectId) {
@@ -681,9 +760,11 @@ export class AntigravityAdapter implements AgentAdapter {
             `Antigravity conversation ${convId} completed execution (RUN_STATE_RUNNING → RUN_STATE_IDLE).`,
             ctx.onLog
           );
+          const transcriptReply = readLatestAssistantReplyFromTranscript(convId);
           return {
             success: true,
             summary: lastSummary || `Antigravity conversation ${convId} completed.`,
+            assistantReply: transcriptReply || lastSummary || `Antigravity conversation ${convId} completed.`,
             sessionId: convId,
           };
         }
@@ -696,9 +777,11 @@ export class AntigravityAdapter implements AgentAdapter {
             `Antigravity conversation ${convId} finished a verified turn and returned to RUN_STATE_IDLE.`,
             ctx.onLog
           );
+          const transcriptReply = readLatestAssistantReplyFromTranscript(convId);
           return {
             success: true,
             summary: lastSummary || `Antigravity conversation ${convId} completed.`,
+            assistantReply: transcriptReply || lastSummary || `Antigravity conversation ${convId} completed.`,
             sessionId: convId,
           };
         }

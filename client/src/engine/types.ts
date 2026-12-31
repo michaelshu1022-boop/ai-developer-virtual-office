@@ -8,6 +8,8 @@ import type {
 
 export type ZoneId = 'main_office' | 'pm_office' | 'meeting_room' | 'task_board' | 'lounge'
 
+export type PerfMode = 'balanced' | 'eco'
+
 export type InteractableKind =
   | 'project'
   | 'agent'

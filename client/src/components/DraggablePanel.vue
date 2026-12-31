@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { ref, onMounted, onBeforeUnmount, computed } from 'vue'
 import { X, GripHorizontal } from 'lucide-vue-next'
+import { useI18n } from '@/i18n'
+
+const { t } = useI18n()
 
 const props = withDefaults(
   defineProps<{
@@ -114,7 +117,7 @@ const panelStyle = computed(() => ({
         <button
           type="button"
           class="flex h-7 w-7 items-center justify-center rounded-lg text-slate-500 transition hover:bg-slate-200/70 hover:text-slate-900"
-          title="Close (Esc)"
+          :title="`${t('close')} (Esc)`"
           @click="emit('close')"
         >
           <X class="h-4 w-4" />

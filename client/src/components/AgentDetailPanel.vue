@@ -15,6 +15,7 @@ import {
   Kanban,
   Sparkles,
   Inbox,
+  MessageSquare,
 } from 'lucide-vue-next'
 import type { DispatchMode } from '@shared/types'
 import DraggablePanel from './DraggablePanel.vue'
@@ -24,7 +25,15 @@ import {
   CONNECTION_MODE_META,
   TASK_STATUS_META,
   formatElapsed,
+  getAgentStatusLabel,
+  getConnectionModeLabel,
+  getConnectionModeTooltip,
+  getModelLabel,
+  getModelOptions,
+  getTaskStatusLabel,
+  type ModelOptionValue,
 } from '@/utils/format'
+import { useI18n } from '@/i18n'
 
 const props = defineProps<{
   panelId: string
@@ -37,6 +46,7 @@ const emit = defineEmits<{
 }>()
 
 const store = useOfficeStore()
+const { t } = useI18n()
 const logContainer = ref<HTMLElement | null>(null)
 const quickTitle = ref('')
 const quickPrompt = ref('')
@@ -44,6 +54,27 @@ const quickCommand = ref('')
 const quickRequirements = ref('')
 const executionMode = ref<'antigravity_session' | 'current_session_inbox'>('current_session_inbox')
 const userPickedMode = ref(false)
+const modelOptions = computed(() => getModelOptions(store.availableModels))
+const selectedModel = ref<ModelOptionValue>(
+  (() => {
+    try {
+      const saved = localStorage.getItem('office_selected_model')
+      if (saved === 'auto' || saved === 'pro' || saved === 'flash' || saved === 'flash_lite') {
+        return saved
+      }
+    } catch {
+      // ignore
+    }
+    return 'auto'
+  })()
+)
+watch(selectedModel, (val) => {
+  try {
+    localStorage.setItem('office_selected_model', val)
+  } catch {
+    // ignore
+  }
+})
 const showQuickOptions = ref(false)
 const dispatching = ref(false)
 const toggling = ref(false)
@@ -118,7 +149,7 @@ function selectMode(mode: 'antigravity_session' | 'current_session_inbox') {
 }
 
 const agentTasks = computed(() =>
-  store.tasks.filter((t) => t.agentId === props.agentId).slice(0, 12)
+  store.tasks.filter((taskItem) => taskItem.agentId === props.agentId).slice(0, 12)
 )
 
 const elapsedText = computed(() => {
@@ -143,7 +174,7 @@ async function onStartAgent() {
   try {
     await store.startAgent(agent.value.id)
   } catch (err) {
-    store.pushLocalToast('error', 'Start Failed', err instanceof Error ? err.message : 'Error')
+    store.pushLocalToast('error', t('start'), err instanceof Error ? err.message : 'Error')
   } finally {
     toggling.value = false
   }
@@ -155,7 +186,7 @@ async function onStopAgent() {
   try {
     await store.stopAgent(agent.value.id)
   } catch (err) {
-    store.pushLocalToast('error', 'Stop Failed', err instanceof Error ? err.message : 'Error')
+    store.pushLocalToast('error', t('stop'), err instanceof Error ? err.message : 'Error')
   } finally {
     toggling.value = false
   }
@@ -172,11 +203,7 @@ async function onQuickDispatch() {
   if (!agent.value || !quickTitle.value.trim()) return
   const targetProjectId = agent.value.projectId
   if (!targetProjectId) {
-    store.pushLocalToast(
-      'warning',
-      'Agent Has No Project',
-      'Assign this agent to a project before dispatching project tasks.'
-    )
+    store.pushLocalToast('warning', t('agentNoProjectTitle'), t('agentNoProjectMsg'))
     return
   }
 
@@ -198,6 +225,7 @@ async function onQuickDispatch() {
       priority: 'medium',
       requirements: quickRequirements.value.trim(),
       command: quickCommand.value.trim() || null,
+      model: selectedModel.value,
       dispatchMode: effectiveMode,
       allowModifyOtherFiles: false,
       dispatchImmediately: effectiveMode !== 'current_session_inbox',
@@ -209,23 +237,28 @@ async function onQuickDispatch() {
     localStorage.removeItem(agentDraftKey.value)
 
     if (effectiveMode === 'current_session_inbox') {
-      store.pushLocalToast('info', 'Queued for Current Session', created.title || savedTitle, {
-        actionLabel: 'Open Task Board',
-        actionPanel: 'taskCenter',
+      store.pushLocalToast('info', t('toastQueuedTitle'), created.title || savedTitle, {
+        actionLabel: t('aiChatOpenBtn'),
+        actionPanel: 'aiChat',
+        actionTargetId: created.id,
       })
+      if (created.id) store.openPanel('aiChat', { targetId: created.id })
     } else if (effectiveMode === 'antigravity_session') {
-      store.pushLocalToast('success', 'Antigravity Session Launched', created.title || savedTitle, {
-        actionLabel: 'Open Task Board',
-        actionPanel: 'taskCenter',
+      store.pushLocalToast('success', t('toastAgyLaunchedTitle'), created.title || savedTitle, {
+        actionLabel: t('aiChatOpenBtn'),
+        actionPanel: 'aiChat',
+        actionTargetId: created.id,
       })
+      if (created.id) store.openPanel('aiChat', { targetId: created.id })
     } else {
-      store.pushLocalToast('success', 'Task Dispatched', created.title || savedTitle, {
-        actionLabel: 'Open Task Board',
-        actionPanel: 'taskCenter',
+      store.pushLocalToast('success', t('toastDispatchedTitle'), created.title || savedTitle, {
+        actionLabel: t('aiChatOpenBtn'),
+        actionPanel: 'aiChat',
+        actionTargetId: created.id,
       })
     }
   } catch (err) {
-    store.pushLocalToast('error', 'Dispatch Failed', err instanceof Error ? err.message : 'Error')
+    store.pushLocalToast('error', t('btnDispatch'), err instanceof Error ? err.message : 'Error')
   } finally {
     dispatching.value = false
   }
@@ -250,7 +283,7 @@ function logLevelClass(level: string): string {
 
 <template>
   <DraggablePanel
-    :title="agent?.name ?? 'AI Agent'"
+    :title="agent?.name ?? t('agentFallbackTitle')"
     :subtitle="agent?.role ?? ''"
     :width="560"
     :initial-x="120"
@@ -271,12 +304,12 @@ function logLevelClass(level: string): string {
         @click="emit('teleport-agent', agent.id)"
       >
         <MapPin class="h-3 w-3 text-sky-600" />
-        <span>Locate</span>
+        <span>{{ t('locate') }}</span>
       </button>
     </template>
 
     <div v-if="!agent" class="py-8 text-center text-xs text-slate-500">
-      Agent not found.
+      {{ t('agentNotFound') }}
     </div>
 
     <div v-else class="space-y-4 text-xs">
@@ -289,15 +322,15 @@ function logLevelClass(level: string): string {
               :class="[AGENT_STATUS_META[agent.status].bg, AGENT_STATUS_META[agent.status].color]"
             >
               <span class="h-2 w-2 rounded-full" :class="AGENT_STATUS_META[agent.status].dot" />
-              {{ AGENT_STATUS_META[agent.status].label }}
+              {{ getAgentStatusLabel(agent.status) }}
             </span>
 
             <span
               class="rounded-md border px-2 py-0.5 text-[10px] font-bold"
               :class="CONNECTION_MODE_META[agent.connectionMode].badgeClass"
-              :title="CONNECTION_MODE_META[agent.connectionMode].tooltip"
+              :title="getConnectionModeTooltip(agent.connectionMode)"
             >
-              {{ CONNECTION_MODE_META[agent.connectionMode].label }}
+              {{ getConnectionModeLabel(agent.connectionMode) }}
             </span>
 
             <span class="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[10px] text-slate-600">
@@ -315,7 +348,7 @@ function logLevelClass(level: string): string {
               @click="onStartAgent"
             >
               <Play class="h-3 w-3" />
-              <span>Start</span>
+              <span>{{ t('start') }}</span>
             </button>
             <button
               v-else
@@ -325,7 +358,7 @@ function logLevelClass(level: string): string {
               @click="onStopAgent"
             >
               <Square class="h-3 w-3" />
-              <span>Stop</span>
+              <span>{{ t('stop') }}</span>
             </button>
           </div>
         </div>
@@ -333,14 +366,14 @@ function logLevelClass(level: string): string {
         <div class="mt-2.5 grid grid-cols-1 gap-1.5 text-[11px] text-slate-600 sm:grid-cols-2">
           <div class="flex items-center gap-1.5 truncate">
             <FolderOpen class="h-3.5 w-3.5 shrink-0 text-slate-400" />
-            <span class="truncate" :title="agent.workDir ?? project?.path ?? 'None'">
-              {{ agent.workDir || project?.path || 'No workDir assigned' }}
+            <span class="truncate" :title="agent.workDir ?? project?.path ?? t('noWorkDir')">
+              {{ agent.workDir || project?.path || t('noWorkDir') }}
             </span>
           </div>
           <div class="flex items-center gap-1.5 truncate">
             <Clock class="h-3.5 w-3.5 shrink-0 text-slate-400" />
             <span>
-              {{ agent.currentTaskTitle ? `Task: ${agent.currentTaskTitle}` : 'Idle — ready for task' }}
+              {{ agent.currentTaskTitle ? `${t('currentTaskPrefix')}${agent.currentTaskTitle}` : t('idleReady') }}
               <strong v-if="elapsedText" class="ml-1 font-mono text-emerald-700">({{ elapsedText }})</strong>
             </span>
           </div>
@@ -366,10 +399,11 @@ function logLevelClass(level: string): string {
                   : 'text-slate-400'
             "
             :disabled="!isConnectedAntigravity"
+            :title="isConnectedAntigravity ? t('modeAgyTooltip') : t('modeAgyDisabledTip')"
             @click="selectMode('antigravity_session')"
           >
             <Sparkles class="h-3 w-3" />
-            <span>Antigravity 新会话</span>
+            <span>{{ t('modeAgyNewSession') }}</span>
           </button>
           <button
             type="button"
@@ -379,10 +413,11 @@ function logLevelClass(level: string): string {
                 ? 'bg-white text-indigo-700 shadow-xs'
                 : 'text-slate-600 hover:text-slate-900'
             "
+            :title="t('modeCurrentInboxTip')"
             @click="selectMode('current_session_inbox')"
           >
             <Inbox class="h-3 w-3" />
-            <span>当前会话队列</span>
+            <span>{{ t('modeCurrentInbox') }}</span>
           </button>
         </div>
 
@@ -395,7 +430,7 @@ function logLevelClass(level: string): string {
               v-model="quickTitle"
               type="text"
               required
-              placeholder="Task Title (saved on Task Board)…"
+              :placeholder="t('agentTitlePlaceholder')"
               class="w-full bg-transparent text-xs font-semibold text-slate-900 placeholder:font-normal placeholder:text-slate-400 outline-none"
             />
           </div>
@@ -404,7 +439,7 @@ function logLevelClass(level: string): string {
             <textarea
               v-model="quickPrompt"
               rows="2"
-              :placeholder="`Message ${agent.name}… (⌘/Ctrl + Enter to submit)`"
+              :placeholder="t('agentPromptPlaceholder', { name: agent.name })"
               class="w-full resize-none bg-transparent text-xs text-slate-700 placeholder:text-slate-400 outline-none"
               @keydown="onQuickPromptKeydown"
             />
@@ -414,19 +449,28 @@ function logLevelClass(level: string): string {
             <input
               v-model="quickCommand"
               type="text"
-              placeholder="Optional CLI cmd (e.g., npm test)"
+              :placeholder="t('cmdShortPlaceholder')"
               class="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-mono text-[11px] outline-none focus:border-sky-400"
             />
             <input
               v-model="quickRequirements"
               type="text"
-              placeholder="Requirements / constraints"
+              :placeholder="t('reqShortPlaceholder')"
               class="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs outline-none focus:border-sky-400"
             />
           </div>
 
-          <div class="flex items-center justify-between gap-2 border-t border-slate-100 bg-slate-50/80 px-2.5 py-1.5">
-            <div class="flex items-center gap-2">
+          <div class="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 bg-slate-50/80 px-2.5 py-1.5">
+            <div class="flex items-center gap-1.5">
+              <select
+                v-model="selectedModel"
+                class="rounded-lg border border-slate-200 bg-white px-1.5 py-1 text-[10px] font-medium text-slate-700 outline-none focus:border-sky-400"
+                :title="t('modelSelectTip')"
+              >
+                <option v-for="opt in modelOptions" :key="opt.value" :value="opt.value">
+                  {{ opt.label }}
+                </option>
+              </select>
               <button
                 type="button"
                 class="inline-flex items-center gap-0.5 rounded-lg px-1.5 py-1 text-[10px] font-semibold text-slate-500 hover:bg-slate-200/60"
@@ -434,7 +478,7 @@ function logLevelClass(level: string): string {
               >
                 <ChevronDown v-if="showQuickOptions" class="h-3 w-3" />
                 <ChevronRight v-else class="h-3 w-3" />
-                <span>Options</span>
+                <span>{{ t('options') }}</span>
               </button>
               <button
                 type="button"
@@ -442,7 +486,7 @@ function logLevelClass(level: string): string {
                 @click="store.openPanel('taskCenter')"
               >
                 <Kanban class="h-3 w-3" />
-                <span>Task Board</span>
+                <span>{{ t('btnTaskBoard') }}</span>
               </button>
             </div>
 
@@ -461,10 +505,10 @@ function logLevelClass(level: string): string {
               <span>
                 {{
                   dispatching
-                    ? 'Sending…'
+                    ? t('btnSending')
                     : executionMode === 'current_session_inbox'
-                      ? 'Queue'
-                      : 'Dispatch'
+                      ? t('btnQueue')
+                      : t('btnDispatch')
                 }}
               </span>
             </button>
@@ -472,7 +516,7 @@ function logLevelClass(level: string): string {
         </form>
 
         <p v-if="isCliWithoutCommand" class="px-1 text-[10px] text-slate-500">
-          CLI Agent 需在 Options 填写命令；或切换 Antigravity 新会话 / 当前会话队列
+          {{ t('cliHint') }}
         </p>
       </div>
 
@@ -481,14 +525,14 @@ function logLevelClass(level: string): string {
         <div class="mb-1.5 flex items-center justify-between">
           <div class="flex items-center gap-1.5 font-semibold text-slate-800">
             <Terminal class="h-3.5 w-3.5 text-slate-600" />
-            <span>Live Execution Logs ({{ logs.length }})</span>
+            <span>{{ t('liveLogsTitle', { count: logs.length }) }}</span>
           </div>
           <button
             type="button"
             class="text-[11px] text-sky-600 hover:underline"
             @click="store.fetchAgentLogs(agent.id)"
           >
-            Reload logs
+            {{ t('reloadLogs') }}
           </button>
         </div>
 
@@ -497,7 +541,7 @@ function logLevelClass(level: string): string {
           class="panel-scroll h-48 overflow-y-auto rounded-xl bg-slate-950 p-3 font-mono text-[11px] leading-relaxed text-slate-200"
         >
           <div v-if="logs.length === 0" class="text-slate-500">
-            Waiting for agent execution output…
+            {{ t('waitingLogs') }}
           </div>
           <div v-for="log in logs" :key="log.id" class="flex gap-2 break-all">
             <span class="shrink-0 text-slate-500">{{ log.timestamp.slice(11, 19) }}</span>
@@ -509,40 +553,56 @@ function logLevelClass(level: string): string {
 
       <!-- Recent Task History -->
       <div v-if="agentTasks.length > 0">
-        <div class="mb-1.5 font-semibold text-slate-800">Task History</div>
+        <div class="mb-1.5 font-semibold text-slate-800">{{ t('taskHistoryTitle') }}</div>
         <div class="space-y-1.5">
           <div
-            v-for="t in agentTasks"
-            :key="t.id"
+            v-for="taskItem in agentTasks"
+            :key="taskItem.id"
             class="flex items-center justify-between gap-2 rounded-lg border border-slate-200/70 bg-white/80 px-2.5 py-1.5"
           >
             <div class="min-w-0">
               <div class="flex flex-wrap items-center gap-1.5">
-                <span class="truncate font-medium text-slate-800">{{ t.title }}</span>
+                <span class="truncate font-medium text-slate-800">{{ taskItem.title }}</span>
                 <span
-                  v-if="t.dispatchMode === 'current_session_inbox'"
+                  v-if="taskItem.dispatchMode === 'current_session_inbox'"
                   class="rounded bg-indigo-50 px-1.5 py-0.2 text-[9px] font-bold text-indigo-700"
                 >
-                  📥 队列
+                  {{ t('badgeInboxShort') }}
                 </span>
                 <span
-                  v-else-if="t.externalSessionId"
+                  v-else-if="taskItem.externalSessionId"
                   class="rounded bg-emerald-50 px-1.5 py-0.2 font-mono text-[9px] font-bold text-emerald-700"
-                  :title="`[Office] ${t.title} — open in Antigravity sidebar`"
+                  :title="`[Office] ${taskItem.title}`"
                 >
-                  AGY: {{ t.externalSessionId.slice(0, 8) }}
+                  AGY: {{ taskItem.externalSessionId.slice(0, 8) }}
+                </span>
+                <span
+                  v-if="taskItem.model && taskItem.model !== 'auto'"
+                  class="rounded bg-slate-100 px-1.5 py-0.2 text-[9px] font-semibold text-slate-600"
+                >
+                  {{ getModelLabel(taskItem.model) }}
                 </span>
               </div>
-              <div v-if="t.resultSummary || t.errorMessage" class="truncate text-[10px] text-slate-500">
-                {{ t.errorMessage || t.resultSummary }}
+              <div v-if="taskItem.resultSummary || taskItem.errorMessage" class="truncate text-[10px] text-slate-500">
+                {{ taskItem.errorMessage || taskItem.resultSummary }}
               </div>
             </div>
-            <span
-              class="shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold"
-              :class="TASK_STATUS_META[t.status].badgeClass"
-            >
-              {{ TASK_STATUS_META[t.status].label }}
-            </span>
+            <div class="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 rounded-lg bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700 hover:bg-indigo-100"
+                @click="store.openPanel('aiChat', { targetId: taskItem.id })"
+              >
+                <MessageSquare class="h-3 w-3" />
+                <span>{{ t('aiChatViewReply') }}</span>
+              </button>
+              <span
+                class="shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold"
+                :class="TASK_STATUS_META[taskItem.status].badgeClass"
+              >
+                {{ getTaskStatusLabel(taskItem.status) }}
+              </span>
+            </div>
           </div>
         </div>
       </div>

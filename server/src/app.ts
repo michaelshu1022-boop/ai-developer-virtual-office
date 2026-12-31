@@ -101,6 +101,10 @@ export async function createApp(options?: CreateAppOptions): Promise<{
     return office.getOverview(query.refresh === '1' || query.refresh === 'true');
   });
 
+  app.get('/api/models', async () => {
+    return office.getAvailableModels();
+  });
+
   // Settings & Scan Roots
   app.get('/api/settings', async () => {
     return office.db.getSettings();
@@ -353,6 +357,36 @@ export async function createApp(options?: CreateAppOptions): Promise<{
     return { deleted: true, id: req.params.id };
   });
 
+  app.get<{ Params: { id: string } }>('/api/tasks/:id/messages', async (req, reply) => {
+    const result = office.tasks.getTaskMessages(req.params.id);
+    if (!result) return reply.code(404).send({ error: 'Task not found' });
+    return result;
+  });
+
+  app.post<{
+    Params: { id: string };
+    Body: {
+      content?: string;
+      model?: string | null;
+      mode?: 'current_session_inbox' | 'antigravity_session';
+    };
+  }>('/api/tasks/:id/messages', async (req, reply) => {
+    if (!req.body?.content?.trim()) {
+      return reply.code(400).send({ error: 'content is required' });
+    }
+    try {
+      const result = office.tasks.postUserFollowUpMessage(req.params.id, {
+        content: req.body.content,
+        model: req.body.model,
+        mode: req.body.mode,
+      });
+      if (!result) return reply.code(404).send({ error: 'Task not found' });
+      return reply.code(201).send(result);
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
   app.post<{ Params: { id: string } }>('/api/tasks/:id/dispatch', async (req, reply) => {
     const task = office.db.getTask(req.params.id);
     if (!task) return reply.code(404).send({ error: 'Task not found' });
@@ -410,7 +444,34 @@ export async function createApp(options?: CreateAppOptions): Promise<{
 
   app.post<{
     Params: { taskId: string };
-    Body: { success?: boolean; summary?: string; errorMessage?: string };
+    Body: { content?: string; markComplete?: boolean; summary?: string; model?: string | null };
+  }>('/api/inbox/:taskId/reply', async (req, reply) => {
+    if (!req.body?.content?.trim()) {
+      return reply.code(400).send({ error: 'content is required' });
+    }
+    try {
+      const replied = office.tasks.replyToInboxTask(req.params.taskId, {
+        content: req.body.content,
+        markComplete: req.body.markComplete,
+        summary: req.body.summary,
+        model: req.body.model,
+      });
+      if (!replied) return reply.code(404).send({ error: 'Task not found' });
+      return reply.code(201).send(replied);
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post<{
+    Params: { taskId: string };
+    Body: {
+      success?: boolean;
+      summary?: string;
+      content?: string;
+      errorMessage?: string;
+      model?: string | null;
+    };
   }>('/api/inbox/:taskId/complete', async (req, reply) => {
     if (typeof req.body?.success !== 'boolean') {
       return reply.code(400).send({ error: 'success (boolean) is required' });
@@ -418,7 +479,9 @@ export async function createApp(options?: CreateAppOptions): Promise<{
     const completed = office.tasks.completeInboxTask(req.params.taskId, {
       success: req.body.success,
       summary: req.body.summary,
+      content: req.body.content,
       errorMessage: req.body.errorMessage,
+      model: req.body.model,
     });
     if (!completed) return reply.code(404).send({ error: 'Task not found' });
     return completed;

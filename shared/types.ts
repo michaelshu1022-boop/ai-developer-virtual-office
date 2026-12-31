@@ -124,6 +124,7 @@ export interface Task {
   allowModifyOtherFiles: boolean;
   command: string | null;
   dispatchMode?: DispatchMode;
+  model?: string | null;
   externalSessionId?: string | null;
   resultSummary: string | null;
   errorMessage: string | null;
@@ -140,6 +141,19 @@ export interface AgentLog {
   taskId: string | null;
   level: LogLevel;
   message: string;
+  timestamp: string;
+}
+
+export type TaskMessageRole = 'user' | 'assistant' | 'system';
+
+export interface TaskMessage {
+  id: string;
+  taskId: string;
+  projectId: string;
+  agentId: string | null;
+  role: TaskMessageRole;
+  content: string;
+  model: string | null;
   timestamp: string;
 }
 
@@ -259,6 +273,7 @@ export type WsEvent =
   | { type: 'task:update'; payload: Task; timestamp: string }
   | { type: 'task:delete'; payload: { id: string }; timestamp: string }
   | { type: 'log:append'; payload: AgentLog; timestamp: string }
+  | { type: 'chat:message'; payload: TaskMessage; timestamp: string }
   | { type: 'meeting:update'; payload: MeetingSession; timestamp: string }
   | { type: 'activity:append'; payload: ActivityEvent; timestamp: string }
   | { type: 'overview:update'; payload: OfficeOverview; timestamp: string }
@@ -326,6 +341,7 @@ export interface CreateTaskInput {
   allowModifyOtherFiles?: boolean;
   command?: string | null;
   dispatchMode?: DispatchMode;
+  model?: string | null;
   timeoutSeconds?: number;
   dispatchImmediately?: boolean;
   subTasks?: SubTaskInput[];
@@ -336,4 +352,21 @@ export interface UpdateSettingsInput {
   antigravityApiUrl?: string | null;
   defaultTaskTimeoutSeconds?: number;
   autoScanOnStartup?: boolean;
+}
+
+export interface ModelOption {
+  id: string;
+  label: string;
+  tier: 'auto' | 'pro' | 'flash' | 'flash_lite' | 'custom';
+  provider: 'antigravity';
+  available: boolean;
+}
+
+export interface ModelsResponse {
+  antigravityAvailable: boolean;
+  models: ModelOption[];
+  logLocations: {
+    dbPath: string;
+    devLogPath: string;
+  };
 }

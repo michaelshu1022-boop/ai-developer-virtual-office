@@ -10,6 +10,7 @@ import {
 } from './textures'
 import { MEETING_TABLE_CENTER, OFFICE_BOUNDS } from './officeLayout'
 import type { AABB, InteractableInfo } from './types'
+import { t } from '@/i18n'
 
 export interface StaticOfficeBuildResult {
   colliders: AABB[]
@@ -274,12 +275,12 @@ export function buildStaticOffice(scene: THREE.Scene): StaticOfficeBuildResult {
   // ZONE 4: 3D KANBAN TASK BOARD (Central North Hallway Feature Wall)
   // =========================================================================
   const taskBoardCanvas = document.createElement('canvas')
-  taskBoardCanvas.width = 1280
-  taskBoardCanvas.height = 560
+  taskBoardCanvas.width = 1024
+  taskBoardCanvas.height = 448
   drawTaskBoardCanvas(taskBoardCanvas, [], [])
   const taskBoardTexture = new THREE.CanvasTexture(taskBoardCanvas)
   taskBoardTexture.colorSpace = THREE.SRGBColorSpace
-  taskBoardTexture.anisotropy = 4
+  taskBoardTexture.anisotropy = 2
 
   const boardFrameMat = new THREE.MeshStandardMaterial({ color: 0xb47b48, roughness: 0.65 })
   const boardGroup = new THREE.Group()
@@ -320,7 +321,7 @@ export function buildStaticOffice(scene: THREE.Scene): StaticOfficeBuildResult {
   interactables.push({
     kind: 'task_board',
     id: 'task_board',
-    label: 'Open Task Board',
+    label: t('interactTaskBoard'),
     position: { x: 1.8, y: 1.4, z: -14.2 },
   })
 
@@ -366,13 +367,12 @@ export function buildStaticOffice(scene: THREE.Scene): StaticOfficeBuildResult {
     collide: true,
     label: 'PM Desk',
   })
-  // Executive glowing console monitor on PM desk
+  // Executive glowing console monitor on PM desk (small prop: no shadow cast)
   const pmMonitor = new THREE.Mesh(
     new THREE.BoxGeometry(1.15, 0.58, 0.08),
     new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.3, metalness: 0.5 })
   )
   pmMonitor.position.set(14.0, 1.22, -10.55)
-  pmMonitor.castShadow = true
   scene.add(pmMonitor)
 
   const pmChair = new THREE.Mesh(
@@ -383,10 +383,10 @@ export function buildStaticOffice(scene: THREE.Scene): StaticOfficeBuildResult {
   pmChair.castShadow = true
   scene.add(pmChair)
 
-  // Executive Overview Wall Screen on East Wall (X = 19.65)
+  // Executive Overview Wall Screen on East Wall (X = 19.65, lean 768×432 VRAM)
   const pmScreenCanvas = document.createElement('canvas')
-  pmScreenCanvas.width = 960
-  pmScreenCanvas.height = 540
+  pmScreenCanvas.width = 768
+  pmScreenCanvas.height = 432
   drawPmOverviewCanvas(
     pmScreenCanvas,
     {
@@ -405,7 +405,7 @@ export function buildStaticOffice(scene: THREE.Scene): StaticOfficeBuildResult {
   )
   const pmScreenTexture = new THREE.CanvasTexture(pmScreenCanvas)
   pmScreenTexture.colorSpace = THREE.SRGBColorSpace
-  pmScreenTexture.anisotropy = 4
+  pmScreenTexture.anisotropy = 2
 
   const pmWallFrame = new THREE.Mesh(
     new THREE.BoxGeometry(0.16, 2.55, 4.4),
@@ -436,7 +436,7 @@ export function buildStaticOffice(scene: THREE.Scene): StaticOfficeBuildResult {
   interactables.push({
     kind: 'pm_office',
     id: 'pm_office',
-    label: 'Open Project Manager Console',
+    label: t('interactPmOffice'),
     position: { x: 13.6, y: 1.2, z: -9.4 },
   })
 
@@ -504,7 +504,6 @@ export function buildStaticOffice(scene: THREE.Scene): StaticOfficeBuildResult {
   const armInst = new THREE.InstancedMesh(chairArmGeo, chairBaseMat, chairCount * 2)
   seatInst.castShadow = true
   backInst.castShadow = true
-  baseInst.castShadow = true
 
   const localPivot = new THREE.Object3D()
   const childDummy = new THREE.Object3D()
@@ -568,14 +567,14 @@ export function buildStaticOffice(scene: THREE.Scene): StaticOfficeBuildResult {
   puckLed.position.set(MEETING_TABLE_CENTER.x, 0.905, MEETING_TABLE_CENTER.z)
   scene.add(puck, puckLed)
 
-  // Meeting Room Presentation Whiteboard on East Wall
+  // Meeting Room Presentation Whiteboard on East Wall (lean 768×400 VRAM)
   const meetingScreenCanvas = document.createElement('canvas')
-  meetingScreenCanvas.width = 960
-  meetingScreenCanvas.height = 500
+  meetingScreenCanvas.width = 768
+  meetingScreenCanvas.height = 400
   drawMeetingScreenCanvas(meetingScreenCanvas, [])
   const meetingScreenTexture = new THREE.CanvasTexture(meetingScreenCanvas)
   meetingScreenTexture.colorSpace = THREE.SRGBColorSpace
-  meetingScreenTexture.anisotropy = 4
+  meetingScreenTexture.anisotropy = 2
 
   const meetingFrame = new THREE.Mesh(new THREE.BoxGeometry(0.14, 2.35, 4.5), boardFrameMat)
   meetingFrame.position.set(19.72, 2.25, MEETING_TABLE_CENTER.z)
@@ -601,7 +600,7 @@ export function buildStaticOffice(scene: THREE.Scene): StaticOfficeBuildResult {
   interactables.push({
     kind: 'meeting_room',
     id: 'meeting_room',
-    label: 'Inspect Meeting Room',
+    label: t('interactMeetingRoom'),
     position: { x: 10.6, y: 1.2, z: MEETING_TABLE_CENTER.z },
   })
 
@@ -644,24 +643,32 @@ export function buildStaticOffice(scene: THREE.Scene): StaticOfficeBuildResult {
   mug2.position.set(-4.0, 1.2, 14.55)
   scene.add(mug1, mug2)
 
-  // Bookshelves along South-East lounge edge
+  // Bookshelves along South-East lounge edge (28 books batched into 1 InstancedMesh draw call!)
   const shelfMat = new THREE.MeshStandardMaterial({ color: 0xb07d4f, roughness: 0.7 })
   addStaticBox(2.2, 1.25, 15.15, 2.8, 2.5, 0.65, shelfMat, { collide: true, label: 'Bookshelf' })
   const bookColors = [0xef4444, 0x3b82f6, 0x10b981, 0xf59e0b, 0x8b5cf6]
+  const bookInst = new THREE.InstancedMesh(
+    new THREE.BoxGeometry(0.24, 0.34, 0.34),
+    new THREE.MeshStandardMaterial({ roughness: 0.7 }),
+    28
+  )
+  let bookIdx = 0
   for (let row = 0; row < 4; row++) {
     for (let b = 0; b < 7; b++) {
-      const book = new THREE.Mesh(
-        new THREE.BoxGeometry(0.24, 0.34, 0.34),
-        new THREE.MeshStandardMaterial({ color: bookColors[(row + b) % bookColors.length], roughness: 0.7 })
-      )
-      book.position.set(1.15 + b * 0.34, 0.45 + row * 0.55, 15.05)
-      book.matrixAutoUpdate = false
-      book.updateMatrix()
-      scene.add(book)
+      dummy.position.set(1.15 + b * 0.34, 0.45 + row * 0.55, 15.05)
+      dummy.rotation.set(0, 0, 0)
+      dummy.scale.set(1, 1, 1)
+      dummy.updateMatrix()
+      bookInst.setMatrixAt(bookIdx, dummy.matrix)
+      bookInst.setColorAt(bookIdx, tmpColor.setHex(bookColors[(row + b) % bookColors.length]))
+      bookIdx += 1
     }
   }
+  bookInst.instanceMatrix.needsUpdate = true
+  if (bookInst.instanceColor) bookInst.instanceColor.needsUpdate = true
+  scene.add(bookInst)
 
-  // Instanced Potted Office Plants (ceramic pot + low-poly foliage crown)
+  // Instanced Potted Office Plants (ceramic pot + low-poly foliage crown; no shadow cast on small plants)
   const plantLocations: [number, number][] = [
     [-18.6, -14.4],
     [-4.8, -14.4],
@@ -681,8 +688,6 @@ export function buildStaticOffice(scene: THREE.Scene): StaticOfficeBuildResult {
 
   const potInst = new THREE.InstancedMesh(potGeo, potMat, plantLocations.length)
   const leafInst = new THREE.InstancedMesh(leafGeo, leafMat, plantLocations.length)
-  potInst.castShadow = true
-  leafInst.castShadow = true
 
   plantLocations.forEach(([px, pz], i) => {
     dummy.position.set(px, 0.29, pz)
@@ -726,8 +731,9 @@ export function buildStaticOffice(scene: THREE.Scene): StaticOfficeBuildResult {
   welcomeRugInner.receiveShadow = true
   scene.add(welcomeRugOuter, welcomeRugInner)
 
-  // Modern office water cooler near South-East coffee bar / hallway
+  // Modern office water cooler near South-East coffee bar / hallway (secondary prop: no shadow cast)
   addStaticBox(5.2, 0.52, 14.9, 0.52, 1.04, 0.52, counterMat, {
+    castShadow: false,
     collide: true,
     label: 'Water Cooler',
   })
@@ -738,7 +744,7 @@ export function buildStaticOffice(scene: THREE.Scene): StaticOfficeBuildResult {
   coolerJug.position.set(5.2, 1.26, 14.9)
   scene.add(coolerJug)
 
-  // Low wooden planter boxes framing the Main Office / Hallway zone transitions (clear of all pod slots)
+  // Low wooden planter boxes + batched bushes (1 InstancedMesh draw call, no shadow cast on small greenery)
   const planterWoodMat = new THREE.MeshStandardMaterial({ color: 0xc2956b, roughness: 0.72 })
   const bushMat = new THREE.MeshStandardMaterial({ color: 0x4ca97e, roughness: 0.82 })
   const planterSpots: [number, number, number, number][] = [
@@ -746,21 +752,31 @@ export function buildStaticOffice(scene: THREE.Scene): StaticOfficeBuildResult {
     [6.4, -10.7, 1.8, 0.55],
     [6.4, 1.5, 0.55, 2.2],
   ]
+  const bushCoords: [number, number][] = []
   for (const [px, pz, pw, pd] of planterSpots) {
-    addStaticBox(px, 0.28, pz, pw, 0.56, pd, planterWoodMat, { collide: true, label: 'Planter' })
+    addStaticBox(px, 0.28, pz, pw, 0.56, pd, planterWoodMat, {
+      castShadow: false,
+      collide: true,
+      label: 'Planter',
+    })
     const count = Math.max(2, Math.round(Math.max(pw, pd) * 1.4))
     for (let k = 0; k < count; k++) {
       const frac = count === 1 ? 0 : k / (count - 1) - 0.5
       const bx = px + (pw > pd ? frac * (pw - 0.5) : 0)
       const bz = pz + (pd >= pw ? frac * (pd - 0.5) : 0)
-      const bush = new THREE.Mesh(new THREE.DodecahedronGeometry(0.28, 0), bushMat)
-      bush.position.set(bx, 0.72, bz)
-      bush.castShadow = true
-      bush.matrixAutoUpdate = false
-      bush.updateMatrix()
-      scene.add(bush)
+      bushCoords.push([bx, bz])
     }
   }
+  const bushInst = new THREE.InstancedMesh(new THREE.DodecahedronGeometry(0.28, 0), bushMat, bushCoords.length)
+  bushCoords.forEach(([bx, bz], i) => {
+    dummy.position.set(bx, 0.72, bz)
+    dummy.rotation.set(0, i * 0.7, 0)
+    dummy.scale.set(1, 1, 1)
+    dummy.updateMatrix()
+    bushInst.setMatrixAt(i, dummy.matrix)
+  })
+  bushInst.instanceMatrix.needsUpdate = true
+  scene.add(bushInst)
 
   // Framed architectural geometric art prints on East wall (PM Office & Meeting Room)
   const addArtFrame = (x: number, y: number, z: number, rotY: number, palette: [string, string, string]) => {

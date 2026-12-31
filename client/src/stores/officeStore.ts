@@ -14,12 +14,15 @@ import type {
   OfficeStateSnapshot,
   Project,
   Task,
+  TaskMessage,
   UpdateProjectInput,
   UpdateSettingsInput,
   WsEvent,
 } from '@shared/types'
-import { officeApi } from '@/api/officeApi'
+import { officeApi, type LocalModelInfo } from '@/api/officeApi'
 import { soundEngine } from '@/engine/soundEngine'
+import type { PerfMode } from '@/engine/types'
+import { t } from '@/i18n'
 
 export type PanelKind =
   | 'project'
@@ -30,6 +33,7 @@ export type PanelKind =
   | 'settings'
   | 'meetingRoom'
   | 'agentsList'
+  | 'aiChat'
 
 export interface OpenPanel {
   id: string
@@ -44,6 +48,7 @@ export interface ToastItem extends NotificationPayload {
   read: boolean
   actionLabel?: string
   actionPanel?: PanelKind
+  actionTargetId?: string | null
 }
 
 export const useOfficeStore = defineStore('office', () => {
@@ -78,8 +83,10 @@ export const useOfficeStore = defineStore('office', () => {
     alerts: [],
   })
 
-  // Live logs keyed by agentId
+  // Live logs keyed by agentId & contextual chat messages keyed by taskId
   const logsByAgentId = ref<Record<string, AgentLog[]>>({})
+  const messagesByTaskId = ref<Record<string, TaskMessage[]>>({})
+  const availableModels = ref<LocalModelInfo[]>([])
 
   // Connection & UI state
   const wsStatus = ref<'connecting' | 'connected' | 'disconnected'>('connecting')
@@ -87,6 +94,28 @@ export const useOfficeStore = defineStore('office', () => {
   const notifications = ref<ToastItem[]>([])
   const activeToasts = ref<ToastItem[]>([])
   const nowMs = ref(Date.now())
+  const perfMode = ref<PerfMode>(
+    (() => {
+      try {
+        return localStorage.getItem('office_perf_mode') === 'eco' ? 'eco' : 'balanced'
+      } catch {
+        return 'balanced'
+      }
+    })()
+  )
+
+  function setPerfMode(mode: PerfMode) {
+    perfMode.value = mode
+    try {
+      localStorage.setItem('office_perf_mode', mode)
+    } catch {
+      // ignore
+    }
+  }
+
+  function togglePerfMode() {
+    setPerfMode(perfMode.value === 'eco' ? 'balanced' : 'eco')
+  }
 
   // Floating panel management
   const openPanels = ref<OpenPanel[]>([])
@@ -161,13 +190,14 @@ export const useOfficeStore = defineStore('office', () => {
 
   function pushNotification(
     n: NotificationPayload,
-    action?: { actionLabel?: string; actionPanel?: PanelKind }
+    action?: { actionLabel?: string; actionPanel?: PanelKind; actionTargetId?: string | null }
   ) {
     const toast: ToastItem = {
       ...n,
       read: false,
       actionLabel: action?.actionLabel,
       actionPanel: action?.actionPanel,
+      actionTargetId: action?.actionTargetId ?? null,
     }
     notifications.value.unshift(toast)
     if (notifications.value.length > 50) notifications.value.length = 50
@@ -182,7 +212,7 @@ export const useOfficeStore = defineStore('office', () => {
     severity: NotificationPayload['severity'],
     title: string,
     message: string,
-    action?: { actionLabel?: string; actionPanel?: PanelKind }
+    action?: { actionLabel?: string; actionPanel?: PanelKind; actionTargetId?: string | null }
   ) {
     pushNotification(
       {
@@ -210,7 +240,7 @@ export const useOfficeStore = defineStore('office', () => {
     opts?: { targetId?: string | null; presetProjectId?: string | null; presetAgentId?: string | null }
   ) {
     const key =
-      kind === 'project' || kind === 'agent'
+      kind === 'project' || kind === 'agent' || kind === 'aiChat'
         ? `${kind}:${opts?.targetId ?? ''}`
         : kind
     const existing = openPanels.value.find((p) => p.id === key)
@@ -219,6 +249,9 @@ export const useOfficeStore = defineStore('office', () => {
       existing.zIndex = nextZIndex
       if (opts?.presetProjectId !== undefined) existing.presetProjectId = opts.presetProjectId
       if (opts?.presetAgentId !== undefined) existing.presetAgentId = opts.presetAgentId
+      if (kind === 'aiChat' && opts?.targetId) {
+        void fetchTaskMessages(opts.targetId)
+      }
       return
     }
     openPanels.value.push({
@@ -231,6 +264,8 @@ export const useOfficeStore = defineStore('office', () => {
     })
     if (kind === 'agent' && opts?.targetId) {
       void fetchAgentLogs(opts.targetId)
+    } else if (kind === 'aiChat' && opts?.targetId) {
+      void fetchTaskMessages(opts.targetId)
     }
   }
 
@@ -299,6 +334,18 @@ export const useOfficeStore = defineStore('office', () => {
           list.push(log)
           if (list.length > 400) list.splice(0, list.length - 400)
           logsByAgentId.value[log.agentId] = list
+        }
+        break
+      }
+      case 'chat:message': {
+        const msg = event.payload
+        const list = messagesByTaskId.value[msg.taskId] ?? []
+        if (!list.some((m) => m.id === msg.id)) {
+          list.push(msg)
+          messagesByTaskId.value[msg.taskId] = list
+          if (msg.role === 'assistant') {
+            soundEngine.playInteract()
+          }
         }
         break
       }
@@ -381,14 +428,31 @@ export const useOfficeStore = defineStore('office', () => {
     }
   }
 
+  let idleClockTicks = 0
+
   async function init() {
     disposed = false
     if (!clockTimer) {
+      // Smart clock tick: 1s only when an agent is actively working/thinking; throttled to 15s when idle & skipped when tab hidden!
       clockTimer = window.setInterval(() => {
-        nowMs.value = Date.now()
+        if (document.hidden) return
+        const hasActiveTimer = agents.value.some(
+          (a) => a.status === 'working' || a.status === 'thinking'
+        )
+        if (hasActiveTimer) {
+          idleClockTicks = 0
+          nowMs.value = Date.now()
+        } else {
+          idleClockTicks += 1
+          if (idleClockTicks >= 15) {
+            idleClockTicks = 0
+            nowMs.value = Date.now()
+          }
+        }
       }, 1000)
     }
     await fetchInitialState()
+    void fetchModels()
     connectWebSocket()
   }
 
@@ -413,6 +477,17 @@ export const useOfficeStore = defineStore('office', () => {
     }
   }
 
+  async function fetchModels() {
+    try {
+      const res = await officeApi.getModels()
+      if (Array.isArray(res.models) && res.models.length > 0) {
+        availableModels.value = res.models
+      }
+    } catch {
+      // fallback handled gracefully by UI helpers
+    }
+  }
+
   async function scanProjects(roots?: string[]) {
     scanning.value = true
     try {
@@ -429,20 +504,20 @@ export const useOfficeStore = defineStore('office', () => {
       if (res.antigravityAvailable) {
         pushLocalToast(
           'success',
-          'Scan Complete (Antigravity + Local)',
-          `Synced ${agyProjects} Antigravity project(s) & ${agyAgents} live session(s), plus ${localCount} local repo(s).`
+          t('toastScanCompleteTitle'),
+          t('toastScanCompleteMsg', { agyProjects, agyAgents, localCount })
         )
       } else {
         pushLocalToast(
           'warning',
-          'Local Scan Complete (Antigravity Offline)',
-          `Found ${projects.value.length} local project(s). Start server inside Antigravity or set ANTIGRAVITY_LS_ADDRESS + ANTIGRAVITY_CSRF_TOKEN to sync live Antigravity projects.`
+          t('toastScanOfflineTitle'),
+          t('toastScanOfflineMsg', { count: projects.value.length })
         )
       }
       return res
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Scan failed'
-      pushLocalToast('error', 'Scan Failed', msg)
+      const msg = err instanceof Error ? err.message : t('toastScanFailed')
+      pushLocalToast('error', t('toastScanFailed'), msg)
       throw err
     } finally {
       scanning.value = false
@@ -457,7 +532,7 @@ export const useOfficeStore = defineStore('office', () => {
     if (res.scanResult) {
       await fetchInitialState()
     }
-    pushLocalToast('info', 'Scan Root Added', trimmed)
+    pushLocalToast('info', t('toastRootAdded'), trimmed)
   }
 
   async function removeScanRoot(path: string) {
@@ -468,14 +543,14 @@ export const useOfficeStore = defineStore('office', () => {
   async function updateSettings(input: UpdateSettingsInput) {
     const updated = await officeApi.updateSettings(input)
     settings.value = updated
-    pushLocalToast('success', 'Settings Saved', 'Office configuration updated.')
+    pushLocalToast('success', t('toastSettingsSavedTitle'), t('toastSettingsSavedMsg'))
   }
 
   async function createProject(input: CreateProjectInput) {
     const created = await officeApi.createProject(input)
     upsertById(projects.value, created)
     recomputeOverviewFallback()
-    pushLocalToast('success', 'Project Added', `Workstation created for ${created.name}`)
+    pushLocalToast('success', t('toastProjectAddedTitle'), t('toastProjectAddedMsg', { name: created.name }))
     return created
   }
 
@@ -490,7 +565,7 @@ export const useOfficeStore = defineStore('office', () => {
     projects.value = projects.value.filter((p) => p.id !== id)
     closePanel(`project:${id}`)
     recomputeOverviewFallback()
-    pushLocalToast('info', 'Project Removed', 'Workstation removed from office.')
+    pushLocalToast('info', t('toastProjectRemovedTitle'), t('toastProjectRemovedMsg'))
   }
 
   async function refreshProject(id: string) {
@@ -503,7 +578,7 @@ export const useOfficeStore = defineStore('office', () => {
     const created = await officeApi.createAgent(input)
     upsertById(agents.value, created)
     recomputeOverviewFallback()
-    pushLocalToast('success', 'Agent Added', `${created.name} joined the office.`)
+    pushLocalToast('success', t('toastAgentAddedTitle'), t('toastAgentAddedMsg', { name: created.name }))
     return created
   }
 
@@ -522,7 +597,7 @@ export const useOfficeStore = defineStore('office', () => {
   async function discoverAgents() {
     const res = await officeApi.discoverAgents()
     await fetchInitialState()
-    pushLocalToast('info', 'Agent Discovery Complete', 'Refreshed live adapter status & sessions.')
+    pushLocalToast('info', t('toastDiscoverTitle'), t('toastDiscoverMsg'))
     return res
   }
 
@@ -604,6 +679,45 @@ export const useOfficeStore = defineStore('office', () => {
     return res.task
   }
 
+  async function fetchTaskMessages(taskId: string) {
+    try {
+      const res = await officeApi.getTaskMessages(taskId)
+      if (Array.isArray(res.messages)) {
+        messagesByTaskId.value[taskId] = res.messages
+      }
+      if (res.task?.id) {
+        upsertById(tasks.value, res.task)
+      }
+    } catch {
+      // keep existing messages if request fails
+    }
+  }
+
+  async function sendTaskMessage(
+    taskId: string,
+    content: string,
+    model?: string | null,
+    mode: 'current_session_inbox' | 'antigravity_session' = 'current_session_inbox'
+  ) {
+    const res = await officeApi.postTaskMessage(taskId, {
+      content,
+      model: model ?? null,
+      mode,
+    })
+    if (res.message?.id) {
+      const list = messagesByTaskId.value[taskId] ?? []
+      if (!list.some((m) => m.id === res.message.id)) {
+        list.push(res.message)
+        messagesByTaskId.value[taskId] = list
+      }
+    }
+    if (res.task?.id) {
+      upsertById(tasks.value, res.task)
+      recomputeOverviewFallback()
+    }
+    return res
+  }
+
   async function endMeeting(id: string) {
     const updated = await officeApi.endMeeting(id)
     upsertById(meetings.value, updated)
@@ -619,11 +733,16 @@ export const useOfficeStore = defineStore('office', () => {
     activities,
     overview,
     logsByAgentId,
+    messagesByTaskId,
+    availableModels,
     wsStatus,
     scanning,
     notifications,
     activeToasts,
     nowMs,
+    perfMode,
+    setPerfMode,
+    togglePerfMode,
     openPanels,
     onlineAgentCount,
     activeTaskCount,
@@ -658,6 +777,8 @@ export const useOfficeStore = defineStore('office', () => {
     retryTask,
     deleteTask,
     completeInboxTask,
+    fetchTaskMessages,
+    sendTaskMessage,
     endMeeting,
   }
 })

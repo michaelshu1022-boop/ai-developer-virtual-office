@@ -23,6 +23,8 @@ import type {
   ProjectStage,
   ProjectTaskStats,
   Task,
+  TaskMessage,
+  TaskMessageRole,
   TaskPriority,
   TaskStatus,
 } from '../../../shared/types.js';
@@ -193,6 +195,7 @@ export class OfficeDatabase {
         allow_modify_other_files INTEGER NOT NULL DEFAULT 0,
         command TEXT,
         dispatch_mode TEXT NOT NULL DEFAULT 'auto',
+        model TEXT,
         external_session_id TEXT,
         result_summary TEXT,
         error_message TEXT,
@@ -241,6 +244,19 @@ export class OfficeDatabase {
       );
 
       CREATE INDEX IF NOT EXISTS idx_activities_time ON activities(timestamp DESC);
+
+      CREATE TABLE IF NOT EXISTS task_messages (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        agent_id TEXT REFERENCES agents(id) ON DELETE SET NULL,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL,
+        model TEXT,
+        timestamp TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_task_messages_task_time ON task_messages(task_id, timestamp);
     `);
 
     this.ensureProjectColumns();
@@ -270,6 +286,9 @@ export class OfficeDatabase {
     const names = new Set(cols.map((c) => c.name));
     if (!names.has('dispatch_mode')) {
       this.db.exec("ALTER TABLE tasks ADD COLUMN dispatch_mode TEXT NOT NULL DEFAULT 'auto'");
+    }
+    if (!names.has('model')) {
+      this.db.exec('ALTER TABLE tasks ADD COLUMN model TEXT');
     }
     if (!names.has('external_session_id')) {
       this.db.exec('ALTER TABLE tasks ADD COLUMN external_session_id TEXT');
@@ -846,6 +865,7 @@ export class OfficeDatabase {
       allowModifyOtherFiles: Boolean(row.allow_modify_other_files),
       command: (row.command as string | null) ?? null,
       dispatchMode: ((row.dispatch_mode as DispatchMode | null) ?? 'auto'),
+      model: (row.model as string | null) ?? null,
       externalSessionId: (row.external_session_id as string | null) ?? null,
       resultSummary: (row.result_summary as string | null) ?? null,
       errorMessage: (row.error_message as string | null) ?? null,
@@ -891,6 +911,27 @@ export class OfficeDatabase {
     return rows.map((r) => this.mapTaskRow(r));
   }
 
+  public listPendingInboxItems(): Task[] {
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT t.* FROM tasks t
+         WHERE (t.dispatch_mode = 'current_session_inbox' AND t.status IN ('pending', 'in_progress'))
+            OR EXISTS (
+              SELECT 1 FROM task_messages m
+              WHERE m.task_id = t.id
+                AND m.role = 'user'
+                AND m.rowid = (
+                  SELECT MAX(m2.rowid) FROM task_messages m2
+                  WHERE m2.task_id = t.id AND m2.role IN ('user', 'assistant')
+                )
+                AND t.dispatch_mode = 'current_session_inbox'
+            )
+         ORDER BY t.created_at DESC, t.rowid DESC`
+      )
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapTaskRow(r));
+  }
+
   public getTask(id: string): Task | null {
     const row = this.db.prepare('SELECT * FROM tasks WHERE id = ?').get(id) as
       | Record<string, unknown>
@@ -918,6 +959,7 @@ export class OfficeDatabase {
     allowModifyOtherFiles?: boolean;
     command?: string | null;
     dispatchMode?: DispatchMode;
+    model?: string | null;
     externalSessionId?: string | null;
     timeoutSeconds?: number;
   }): Task {
@@ -929,9 +971,9 @@ export class OfficeDatabase {
       .prepare(
         `INSERT INTO tasks (
           id, title, description, project_id, agent_id, parent_task_id, status, priority,
-          requirements, allow_modify_other_files, command, dispatch_mode, external_session_id,
+          requirements, allow_modify_other_files, command, dispatch_mode, model, external_session_id,
           result_summary, error_message, retry_count, timeout_seconds, created_at, started_at, completed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, ?, ?, NULL, NULL)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, ?, ?, NULL, NULL)`
       )
       .run(
         id,
@@ -946,6 +988,7 @@ export class OfficeDatabase {
         input.allowModifyOtherFiles ? 1 : 0,
         input.command ?? null,
         input.dispatchMode ?? 'auto',
+        input.model?.trim() || null,
         input.externalSessionId ?? null,
         input.timeoutSeconds ?? settings.defaultTaskTimeoutSeconds,
         now
@@ -967,6 +1010,7 @@ export class OfficeDatabase {
       allowModifyOtherFiles: boolean;
       command: string | null;
       dispatchMode: DispatchMode;
+      model: string | null;
       externalSessionId: string | null;
       resultSummary: string | null;
       errorMessage: string | null;
@@ -991,6 +1035,7 @@ export class OfficeDatabase {
           allow_modify_other_files = ?,
           command = ?,
           dispatch_mode = ?,
+          model = ?,
           external_session_id = ?,
           result_summary = ?,
           error_message = ?,
@@ -1010,6 +1055,7 @@ export class OfficeDatabase {
         (patch.allowModifyOtherFiles ?? existing.allowModifyOtherFiles) ? 1 : 0,
         patch.command !== undefined ? patch.command : existing.command,
         patch.dispatchMode ?? existing.dispatchMode ?? 'auto',
+        patch.model !== undefined ? (patch.model?.trim() || null) : (existing.model ?? null),
         patch.externalSessionId !== undefined
           ? patch.externalSessionId
           : (existing.externalSessionId ?? null),
@@ -1271,6 +1317,64 @@ export class OfficeDatabase {
       title: String(row.title),
       detail: String(row.detail ?? ''),
       severity: row.severity as ActivityEvent['severity'],
+      timestamp: String(row.timestamp),
+    }));
+  }
+
+  // ---------------- TASK MESSAGES ----------------
+
+  public appendTaskMessage(input: {
+    taskId: string;
+    projectId: string;
+    agentId?: string | null;
+    role: TaskMessageRole;
+    content: string;
+    model?: string | null;
+    timestamp?: string;
+  }): TaskMessage {
+    const id = `msg_${randomUUID().slice(0, 10)}`;
+    const timestamp = input.timestamp ?? new Date().toISOString();
+    const content = input.content.slice(0, 32000);
+    const model = input.model?.trim() || null;
+
+    this.db
+      .prepare(
+        `INSERT INTO task_messages (id, task_id, project_id, agent_id, role, content, model, timestamp)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(id, input.taskId, input.projectId, input.agentId ?? null, input.role, content, model, timestamp);
+
+    return {
+      id,
+      taskId: input.taskId,
+      projectId: input.projectId,
+      agentId: input.agentId ?? null,
+      role: input.role,
+      content,
+      model,
+      timestamp,
+    };
+  }
+
+  public listTaskMessages(taskId: string, limit = 200): TaskMessage[] {
+    const safeLimit = Math.max(1, Math.min(500, limit));
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM (
+           SELECT rowid AS _rowid, * FROM task_messages WHERE task_id = ?
+           ORDER BY timestamp DESC, rowid DESC LIMIT ?
+         ) ORDER BY timestamp ASC, _rowid ASC`
+      )
+      .all(taskId, safeLimit) as Array<Record<string, unknown>>;
+
+    return rows.map((row) => ({
+      id: String(row.id),
+      taskId: String(row.task_id),
+      projectId: String(row.project_id),
+      agentId: (row.agent_id as string | null) ?? null,
+      role: row.role as TaskMessageRole,
+      content: String(row.content),
+      model: (row.model as string | null) ?? null,
       timestamp: String(row.timestamp),
     }));
   }
