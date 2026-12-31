@@ -138,6 +138,17 @@ export const officeApi = {
     request<{ ok: boolean }>(`/api/tasks/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
+  completeInboxTask: (
+    taskId: string,
+    input: { success: boolean; summary?: string; errorMessage?: string }
+  ) =>
+    request<{ task: Task; agent: Agent | null; project: Project | null }>(
+      `/api/inbox/${encodeURIComponent(taskId)}/complete`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      }
+    ),
 
   // Meetings
   endMeeting: (id: string) =>

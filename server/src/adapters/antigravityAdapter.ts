@@ -47,6 +47,9 @@ interface ActivePoller {
 export interface AntigravityConfigProvider {
   getApiUrl: () => string | null;
   getDefaultWorkspacePath?: () => string | null;
+  pollIntervalMs?: number;
+  idleConfirmMs?: number;
+  noStartTimeoutMs?: number;
 }
 
 export interface AntigravityProjectDiscovery {
@@ -601,22 +604,44 @@ export class AntigravityAdapter implements AgentAdapter {
         throw new Error('CreateConversation returned no conversationId');
       }
       poller.conversationId = convId;
+      ctx.onSessionCreated?.(convId);
+
+      const initialUpdateTime = created.conversation?.state?.updateTime?.trim() ?? '';
+      const initialSummary = created.conversation?.state?.summary?.trim() ?? '';
+      const startedAtMs = Date.now();
 
       this.emitLog(
         ctx.agent.id,
         ctx.task.id,
         'info',
-        `Launched Antigravity conversation ${convId} — polling state via GetConversation.`,
+        `Launched real Antigravity conversation "[Office] ${ctx.task.title}" (ID: ${convId}) — open it in the Antigravity sidebar to follow along.`,
         ctx.onLog
       );
       ctx.onStatus('working');
 
-      const deadline = Date.now() + Math.max(15, ctx.timeoutSeconds) * 1000;
-      let sawRunning = false;
-      let lastSummary = '';
+      const pollIntervalMs = Math.max(
+        50,
+        this.configProvider?.pollIntervalMs ??
+          (Number(process.env.ANTIGRAVITY_POLL_INTERVAL_MS) || 2000)
+      );
+      const idleConfirmMs = Math.max(
+        pollIntervalMs,
+        this.configProvider?.idleConfirmMs ??
+          (Number(process.env.ANTIGRAVITY_IDLE_CONFIRM_MS) || 15_000)
+      );
+      const noStartTimeoutMs = Math.max(
+        idleConfirmMs,
+        this.configProvider?.noStartTimeoutMs ??
+          (Number(process.env.ANTIGRAVITY_NO_START_TIMEOUT_MS) || 45_000)
+      );
+
+      const deadline = startedAtMs + Math.max(15, ctx.timeoutSeconds) * 1000;
+      let sawRunning = created.conversation?.state?.runState === 'RUN_STATE_RUNNING';
+      let lastSummary = initialSummary;
+      let warnedSlowStart = false;
 
       while (Date.now() < deadline && !poller.cancelled) {
-        await this.sleep(2000, abortController.signal);
+        await this.sleep(pollIntervalMs, abortController.signal);
         const conv = await this.callRpc<AntigravityConversation>(
           'GetConversation',
           { conversationId: convId },
@@ -624,6 +649,8 @@ export class AntigravityAdapter implements AgentAdapter {
         );
         const runState = conv.state?.runState ?? 'RUN_STATE_IDLE';
         const summary = conv.state?.summary?.trim() || '';
+        const updateTime = conv.state?.updateTime?.trim() || '';
+        const elapsedMs = Date.now() - startedAtMs;
 
         if (summary && summary !== lastSummary) {
           lastSummary = summary;
@@ -633,22 +660,67 @@ export class AntigravityAdapter implements AgentAdapter {
         if (runState === 'RUN_STATE_RUNNING') {
           sawRunning = true;
           ctx.onStatus('working');
-        } else if (runState === 'RUN_STATE_CANCELLING') {
+          continue;
+        }
+
+        if (runState === 'RUN_STATE_CANCELLING') {
           ctx.onStatus('waiting');
-        } else if (
-          runState === 'RUN_STATE_IDLE' &&
-          (sawRunning || Date.now() > deadline - (ctx.timeoutSeconds - 4) * 1000)
-        ) {
+          continue;
+        }
+
+        // RUN_STATE_IDLE: never prematurely complete after a few seconds!
+        const hasRealProgress =
+          (summary.length > 0 && summary !== initialSummary) ||
+          (updateTime.length > 0 && updateTime !== initialUpdateTime);
+
+        if (sawRunning) {
           this.emitLog(
             ctx.agent.id,
             ctx.task.id,
             'system',
-            `Antigravity conversation ${convId} reached RUN_STATE_IDLE.`,
+            `Antigravity conversation ${convId} completed execution (RUN_STATE_RUNNING → RUN_STATE_IDLE).`,
             ctx.onLog
           );
           return {
             success: true,
             summary: lastSummary || `Antigravity conversation ${convId} completed.`,
+            sessionId: convId,
+          };
+        }
+
+        if (elapsedMs >= idleConfirmMs && hasRealProgress) {
+          this.emitLog(
+            ctx.agent.id,
+            ctx.task.id,
+            'system',
+            `Antigravity conversation ${convId} finished a verified turn and returned to RUN_STATE_IDLE.`,
+            ctx.onLog
+          );
+          return {
+            success: true,
+            summary: lastSummary || `Antigravity conversation ${convId} completed.`,
+            sessionId: convId,
+          };
+        }
+
+        if (!warnedSlowStart && elapsedMs >= Math.min(30_000, noStartTimeoutMs * 0.65)) {
+          warnedSlowStart = true;
+          this.emitLog(
+            ctx.agent.id,
+            ctx.task.id,
+            'warn',
+            `Antigravity conversation ${convId} is still RUN_STATE_IDLE with no updates yet — continuing to wait...`,
+            ctx.onLog
+          );
+        }
+
+        if (elapsedMs >= noStartTimeoutMs && !hasRealProgress) {
+          const errMsg = `Antigravity conversation ${convId} remained RUN_STATE_IDLE with no updates after ${Math.round(noStartTimeoutMs / 1000)}s. Open "[Office] ${ctx.task.title}" in the Antigravity sidebar to inspect or run it directly.`;
+          this.emitLog(ctx.agent.id, ctx.task.id, 'warn', errMsg, ctx.onLog);
+          return {
+            success: false,
+            summary: lastSummary,
+            errorMessage: errMsg,
             sessionId: convId,
           };
         }

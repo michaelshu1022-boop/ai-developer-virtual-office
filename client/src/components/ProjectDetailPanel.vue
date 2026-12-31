@@ -13,7 +13,10 @@ import {
   Kanban,
   ChevronDown,
   ChevronRight,
+  Sparkles,
+  Inbox,
 } from 'lucide-vue-next'
+import type { DispatchMode } from '@shared/types'
 import DraggablePanel from './DraggablePanel.vue'
 import { useOfficeStore } from '@/stores/officeStore'
 import {
@@ -57,10 +60,44 @@ const draftStorageKey = computed(() => `office_task_draft:${props.projectId}`)
 const draftTitle = ref('')
 const draftPrompt = ref('')
 const selectedAgentId = ref('')
+const executionMode = ref<'antigravity_session' | 'current_session_inbox'>('current_session_inbox')
+const userPickedMode = ref(false)
 const showComposerOptions = ref(false)
 const draftCommand = ref('')
 const dispatching = ref(false)
 const spawningAgent = ref(false)
+
+const selectedAgent = computed(() =>
+  projectAgents.value.find((a) => a.id === selectedAgentId.value) ?? null
+)
+
+const hasConnectedAntigravityAgent = computed(() =>
+  projectAgents.value.some((a) => a.connectionMode === 'connected_real')
+)
+
+const isCliWithoutCommand = computed(
+  () =>
+    selectedAgent.value?.adapterType === 'cli' &&
+    !draftCommand.value.trim() &&
+    !selectedAgent.value.commandTemplate
+)
+
+function syncDefaultMode() {
+  if (userPickedMode.value) return
+  executionMode.value =
+    selectedAgent.value?.connectionMode === 'connected_real'
+      ? 'antigravity_session'
+      : 'current_session_inbox'
+}
+
+function selectMode(mode: 'antigravity_session' | 'current_session_inbox') {
+  userPickedMode.value = true
+  executionMode.value = mode
+  if (mode === 'antigravity_session') {
+    const agy = projectAgents.value.find((a) => a.connectionMode === 'connected_real')
+    if (agy) selectedAgentId.value = agy.id
+  }
+}
 
 function loadProjectDraft() {
   try {
@@ -107,9 +144,14 @@ watch(
       const preferred = list.find((a) => a.connectionMode === 'connected_real') ?? list[0]
       selectedAgentId.value = preferred?.id ?? ''
     }
+    syncDefaultMode()
   },
   { immediate: true }
 )
+
+watch(selectedAgent, () => {
+  syncDefaultMode()
+})
 
 async function onSpawnAgentForProject() {
   if (!project.value) return
@@ -140,6 +182,14 @@ function onComposerKeydown(e: KeyboardEvent) {
 async function onInlineDispatch() {
   if (!project.value || !draftTitle.value.trim() || !selectedAgentId.value) return
   if (!projectAgents.value.some((a) => a.id === selectedAgentId.value)) return
+
+  let effectiveMode: DispatchMode = executionMode.value
+  if (draftCommand.value.trim() && selectedAgent.value?.adapterType === 'cli' && executionMode.value !== 'current_session_inbox') {
+    effectiveMode = 'cli'
+  } else if (executionMode.value === 'antigravity_session' && selectedAgent.value?.connectionMode !== 'connected_real') {
+    effectiveMode = draftCommand.value.trim() ? 'cli' : 'current_session_inbox'
+  }
+
   dispatching.value = true
   try {
     const savedTitle = draftTitle.value.trim()
@@ -150,17 +200,31 @@ async function onInlineDispatch() {
       agentId: selectedAgentId.value,
       priority: 'medium',
       command: draftCommand.value.trim() || null,
+      dispatchMode: effectiveMode,
       allowModifyOtherFiles: false,
-      dispatchImmediately: true,
+      dispatchImmediately: effectiveMode !== 'current_session_inbox',
     })
     draftTitle.value = ''
     draftPrompt.value = ''
     draftCommand.value = ''
     localStorage.removeItem(draftStorageKey.value)
-    store.pushLocalToast('success', 'Task Dispatched', created.title || savedTitle, {
-      actionLabel: 'Open Task Board',
-      actionPanel: 'taskCenter',
-    })
+
+    if (effectiveMode === 'current_session_inbox') {
+      store.pushLocalToast('info', 'Queued for Current Session', created.title || savedTitle, {
+        actionLabel: 'Open Task Board',
+        actionPanel: 'taskCenter',
+      })
+    } else if (effectiveMode === 'antigravity_session') {
+      store.pushLocalToast('success', 'Antigravity Session Launched', created.title || savedTitle, {
+        actionLabel: 'Open Task Board',
+        actionPanel: 'taskCenter',
+      })
+    } else {
+      store.pushLocalToast('success', 'Task Dispatched', created.title || savedTitle, {
+        actionLabel: 'Open Task Board',
+        actionPanel: 'taskCenter',
+      })
+    }
     activeTab.value = 'tasks'
   } catch (err) {
     store.pushLocalToast('error', 'Dispatch Failed', err instanceof Error ? err.message : 'Error')
@@ -278,86 +342,138 @@ async function onRefreshGit() {
       </div>
 
       <!-- Inline Project-Scoped Chat-Box Task Dispatcher -->
-      <form
-        class="overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-xs focus-within:border-sky-400"
-        @submit.prevent="onInlineDispatch"
-      >
-        <div class="border-b border-slate-100 px-3 pt-2 pb-1.5">
-          <input
-            v-model="draftTitle"
-            type="text"
-            required
-            placeholder="Task Title for this project (saved on Task Board)…"
-            class="w-full bg-transparent text-xs font-semibold text-slate-900 placeholder:font-normal placeholder:text-slate-400 outline-none"
-          />
+      <div class="space-y-1.5">
+        <div class="flex items-center gap-1 rounded-xl bg-slate-200/65 p-1">
+          <button
+            type="button"
+            class="flex flex-1 items-center justify-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold transition"
+            :class="
+              executionMode === 'antigravity_session'
+                ? 'bg-white text-emerald-700 shadow-xs'
+                : hasConnectedAntigravityAgent
+                  ? 'text-slate-600 hover:text-slate-900'
+                  : 'text-slate-400'
+            "
+            :disabled="!hasConnectedAntigravityAgent"
+            @click="selectMode('antigravity_session')"
+          >
+            <Sparkles class="h-3 w-3" />
+            <span>Antigravity 新会话</span>
+          </button>
+          <button
+            type="button"
+            class="flex flex-1 items-center justify-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold transition"
+            :class="
+              executionMode === 'current_session_inbox'
+                ? 'bg-white text-indigo-700 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            "
+            @click="selectMode('current_session_inbox')"
+          >
+            <Inbox class="h-3 w-3" />
+            <span>当前会话队列</span>
+          </button>
         </div>
 
-        <div class="px-3 py-1.5">
-          <textarea
-            v-model="draftPrompt"
-            rows="2"
-            placeholder="Send prompt to this project's agent… (⌘/Ctrl + Enter)"
-            class="w-full resize-none bg-transparent text-xs text-slate-700 placeholder:text-slate-400 outline-none"
-            @keydown="onComposerKeydown"
-          />
-        </div>
-
-        <div v-if="showComposerOptions" class="border-t border-slate-100 bg-slate-50/60 px-3 py-2">
-          <input
-            v-model="draftCommand"
-            type="text"
-            placeholder="Optional CLI command (for Spawned CLI agents)"
-            class="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-mono text-[11px] outline-none focus:border-sky-400"
-          />
-        </div>
-
-        <div class="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 bg-slate-50/80 px-2.5 py-1.5">
-          <div v-if="projectAgents.length > 0" class="flex min-w-0 flex-1 items-center gap-1.5">
-            <Bot class="h-3.5 w-3.5 shrink-0 text-emerald-600" />
-            <select
-              v-model="selectedAgentId"
-              class="min-w-0 flex-1 truncate rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-800 outline-none focus:border-sky-400"
-            >
-              <option v-for="a in projectAgents" :key="a.id" :value="a.id">
-                {{ a.name }} · {{ CONNECTION_MODE_META[a.connectionMode].shortLabel }}
-              </option>
-            </select>
+        <form
+          class="overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-xs focus-within:border-sky-400"
+          @submit.prevent="onInlineDispatch"
+        >
+          <div class="border-b border-slate-100 px-3 pt-2 pb-1.5">
+            <input
+              v-model="draftTitle"
+              type="text"
+              required
+              placeholder="Task Title for this project (saved on Task Board)…"
+              class="w-full bg-transparent text-xs font-semibold text-slate-900 placeholder:font-normal placeholder:text-slate-400 outline-none"
+            />
           </div>
 
-          <div v-else class="flex flex-1 items-center justify-between gap-2 rounded-lg bg-amber-50 px-2 py-1 text-[11px] text-amber-800">
-            <span>No agent in this project.</span>
-            <button
-              type="button"
-              class="shrink-0 rounded-md bg-amber-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-amber-700"
-              :disabled="spawningAgent"
-              @click="onSpawnAgentForProject"
-            >
-              {{ spawningAgent ? 'Adding…' : '+ Add Agent' }}
-            </button>
+          <div class="px-3 py-1.5">
+            <textarea
+              v-model="draftPrompt"
+              rows="2"
+              placeholder="Send prompt to this project's agent… (⌘/Ctrl + Enter)"
+              class="w-full resize-none bg-transparent text-xs text-slate-700 placeholder:text-slate-400 outline-none"
+              @keydown="onComposerKeydown"
+            />
           </div>
 
-          <div class="flex shrink-0 items-center gap-1.5">
-            <button
-              type="button"
-              class="inline-flex items-center gap-0.5 rounded-lg px-1.5 py-1 text-[10px] font-semibold text-slate-500 hover:bg-slate-200/60"
-              @click="showComposerOptions = !showComposerOptions"
-            >
-              <ChevronDown v-if="showComposerOptions" class="h-3 w-3" />
-              <ChevronRight v-else class="h-3 w-3" />
-              <span>Options</span>
-            </button>
-
-            <button
-              type="submit"
-              class="inline-flex items-center gap-1 rounded-xl bg-emerald-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
-              :disabled="dispatching || !draftTitle.trim() || !selectedAgentId"
-            >
-              <Send class="h-3 w-3" />
-              <span>{{ dispatching ? 'Sending…' : 'Dispatch' }}</span>
-            </button>
+          <div v-if="showComposerOptions" class="border-t border-slate-100 bg-slate-50/60 px-3 py-2">
+            <input
+              v-model="draftCommand"
+              type="text"
+              placeholder="Optional CLI command (for Spawned CLI agents)"
+              class="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-mono text-[11px] outline-none focus:border-sky-400"
+            />
           </div>
-        </div>
-      </form>
+
+          <div class="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 bg-slate-50/80 px-2.5 py-1.5">
+            <div v-if="projectAgents.length > 0" class="flex min-w-0 flex-1 items-center gap-1.5">
+              <Bot class="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+              <select
+                v-model="selectedAgentId"
+                class="min-w-0 flex-1 truncate rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-800 outline-none focus:border-sky-400"
+              >
+                <option v-for="a in projectAgents" :key="a.id" :value="a.id">
+                  {{ a.name }} · {{ CONNECTION_MODE_META[a.connectionMode].shortLabel }}
+                </option>
+              </select>
+            </div>
+
+            <div v-else class="flex flex-1 items-center justify-between gap-2 rounded-lg bg-amber-50 px-2 py-1 text-[11px] text-amber-800">
+              <span>No agent in this project.</span>
+              <button
+                type="button"
+                class="shrink-0 rounded-md bg-amber-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-amber-700"
+                :disabled="spawningAgent"
+                @click="onSpawnAgentForProject"
+              >
+                {{ spawningAgent ? 'Adding…' : '+ Add Agent' }}
+              </button>
+            </div>
+
+            <div class="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                class="inline-flex items-center gap-0.5 rounded-lg px-1.5 py-1 text-[10px] font-semibold text-slate-500 hover:bg-slate-200/60"
+                @click="showComposerOptions = !showComposerOptions"
+              >
+                <ChevronDown v-if="showComposerOptions" class="h-3 w-3" />
+                <ChevronRight v-else class="h-3 w-3" />
+                <span>Options</span>
+              </button>
+
+              <button
+                type="submit"
+                class="inline-flex items-center gap-1 rounded-xl px-3 py-1 text-[11px] font-semibold text-white disabled:opacity-50"
+                :class="
+                  executionMode === 'current_session_inbox'
+                    ? 'bg-indigo-600 hover:bg-indigo-700'
+                    : 'bg-emerald-600 hover:bg-emerald-700'
+                "
+                :disabled="dispatching || !draftTitle.trim() || !selectedAgentId"
+              >
+                <Inbox v-if="executionMode === 'current_session_inbox'" class="h-3 w-3" />
+                <Send v-else class="h-3 w-3" />
+                <span>
+                  {{
+                    dispatching
+                      ? 'Sending…'
+                      : executionMode === 'current_session_inbox'
+                        ? 'Queue'
+                        : 'Dispatch'
+                  }}
+                </span>
+              </button>
+            </div>
+          </div>
+        </form>
+
+        <p v-if="isCliWithoutCommand" class="px-1 text-[10px] text-slate-500">
+          CLI Agent 需在 Options 填写命令；或切换 Antigravity 新会话 / 当前会话队列
+        </p>
+      </div>
 
       <!-- Sub-tabs -->
       <div class="flex items-center gap-1 rounded-xl bg-slate-200/60 p-1">

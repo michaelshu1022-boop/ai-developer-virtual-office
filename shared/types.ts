@@ -19,6 +19,8 @@ export type TaskStatus =
 
 export type TaskPriority = 'low' | 'medium' | 'high' | 'urgent';
 
+export type DispatchMode = 'auto' | 'antigravity_session' | 'current_session_inbox' | 'cli';
+
 export type LogLevel = 'info' | 'stdout' | 'stderr' | 'warn' | 'error' | 'system';
 
 export type ProgressStatus = 'known' | 'unknown';
@@ -121,6 +123,8 @@ export interface Task {
   requirements: string;
   allowModifyOtherFiles: boolean;
   command: string | null;
+  dispatchMode?: DispatchMode;
+  externalSessionId?: string | null;
   resultSummary: string | null;
   errorMessage: string | null;
   retryCount: number;
@@ -321,6 +325,7 @@ export interface CreateTaskInput {
   requirements?: string;
   allowModifyOtherFiles?: boolean;
   command?: string | null;
+  dispatchMode?: DispatchMode;
   timeoutSeconds?: number;
   dispatchImmediately?: boolean;
   subTasks?: SubTaskInput[];

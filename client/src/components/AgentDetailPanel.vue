@@ -13,7 +13,10 @@ import {
   ChevronDown,
   ChevronRight,
   Kanban,
+  Sparkles,
+  Inbox,
 } from 'lucide-vue-next'
+import type { DispatchMode } from '@shared/types'
 import DraggablePanel from './DraggablePanel.vue'
 import { useOfficeStore } from '@/stores/officeStore'
 import {
@@ -39,6 +42,8 @@ const quickTitle = ref('')
 const quickPrompt = ref('')
 const quickCommand = ref('')
 const quickRequirements = ref('')
+const executionMode = ref<'antigravity_session' | 'current_session_inbox'>('current_session_inbox')
+const userPickedMode = ref(false)
 const showQuickOptions = ref(false)
 const dispatching = ref(false)
 const toggling = ref(false)
@@ -82,6 +87,36 @@ watch([quickTitle, quickPrompt], () => {
 const agent = computed(() => store.agentById(props.agentId))
 const project = computed(() => store.projectById(agent.value?.projectId))
 const logs = computed(() => store.logsByAgentId[props.agentId] ?? [])
+const isConnectedAntigravity = computed(() => agent.value?.connectionMode === 'connected_real')
+const isCliWithoutCommand = computed(
+  () =>
+    agent.value?.adapterType === 'cli' &&
+    !quickCommand.value.trim() &&
+    !agent.value.commandTemplate
+)
+
+watch(
+  agent,
+  (ag) => {
+    if (userPickedMode.value || !ag) return
+    executionMode.value =
+      ag.connectionMode === 'connected_real' ? 'antigravity_session' : 'current_session_inbox'
+  },
+  { immediate: true }
+)
+
+watch(
+  () => props.agentId,
+  () => {
+    userPickedMode.value = false
+  }
+)
+
+function selectMode(mode: 'antigravity_session' | 'current_session_inbox') {
+  userPickedMode.value = true
+  executionMode.value = mode
+}
+
 const agentTasks = computed(() =>
   store.tasks.filter((t) => t.agentId === props.agentId).slice(0, 12)
 )
@@ -144,6 +179,14 @@ async function onQuickDispatch() {
     )
     return
   }
+
+  let effectiveMode: DispatchMode = executionMode.value
+  if (quickCommand.value.trim() && agent.value.adapterType === 'cli' && executionMode.value !== 'current_session_inbox') {
+    effectiveMode = 'cli'
+  } else if (executionMode.value === 'antigravity_session' && agent.value.connectionMode !== 'connected_real') {
+    effectiveMode = quickCommand.value.trim() ? 'cli' : 'current_session_inbox'
+  }
+
   dispatching.value = true
   try {
     const savedTitle = quickTitle.value.trim()
@@ -155,18 +198,32 @@ async function onQuickDispatch() {
       priority: 'medium',
       requirements: quickRequirements.value.trim(),
       command: quickCommand.value.trim() || null,
+      dispatchMode: effectiveMode,
       allowModifyOtherFiles: false,
-      dispatchImmediately: true,
+      dispatchImmediately: effectiveMode !== 'current_session_inbox',
     })
     quickTitle.value = ''
     quickPrompt.value = ''
     quickCommand.value = ''
     quickRequirements.value = ''
     localStorage.removeItem(agentDraftKey.value)
-    store.pushLocalToast('success', 'Task Dispatched', created.title || savedTitle, {
-      actionLabel: 'Open Task Board',
-      actionPanel: 'taskCenter',
-    })
+
+    if (effectiveMode === 'current_session_inbox') {
+      store.pushLocalToast('info', 'Queued for Current Session', created.title || savedTitle, {
+        actionLabel: 'Open Task Board',
+        actionPanel: 'taskCenter',
+      })
+    } else if (effectiveMode === 'antigravity_session') {
+      store.pushLocalToast('success', 'Antigravity Session Launched', created.title || savedTitle, {
+        actionLabel: 'Open Task Board',
+        actionPanel: 'taskCenter',
+      })
+    } else {
+      store.pushLocalToast('success', 'Task Dispatched', created.title || savedTitle, {
+        actionLabel: 'Open Task Board',
+        actionPanel: 'taskCenter',
+      })
+    }
   } catch (err) {
     store.pushLocalToast('error', 'Dispatch Failed', err instanceof Error ? err.message : 'Error')
   } finally {
@@ -296,76 +353,128 @@ function logLevelClass(level: string): string {
       </div>
 
       <!-- Streamlined Chat-Box Style Quick Dispatch -->
-      <form
-        class="overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-xs focus-within:border-sky-400"
-        @submit.prevent="onQuickDispatch"
-      >
-        <div class="border-b border-slate-100 px-3 pt-2.5 pb-1.5">
-          <input
-            v-model="quickTitle"
-            type="text"
-            required
-            placeholder="Task Title (saved on Task Board)…"
-            class="w-full bg-transparent text-xs font-semibold text-slate-900 placeholder:font-normal placeholder:text-slate-400 outline-none"
-          />
-        </div>
-
-        <div class="px-3 py-1.5">
-          <textarea
-            v-model="quickPrompt"
-            rows="2"
-            :placeholder="`Message ${agent.name}… (⌘/Ctrl + Enter to dispatch)`"
-            class="w-full resize-none bg-transparent text-xs text-slate-700 placeholder:text-slate-400 outline-none"
-            @keydown="onQuickPromptKeydown"
-          />
-        </div>
-
-        <div v-if="showQuickOptions" class="grid grid-cols-1 gap-2 border-t border-slate-100 bg-slate-50/60 px-3 py-2 sm:grid-cols-2">
-          <input
-            v-model="quickCommand"
-            type="text"
-            placeholder="Optional CLI cmd (e.g., git status)"
-            class="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-mono text-[11px] outline-none focus:border-sky-400"
-          />
-          <input
-            v-model="quickRequirements"
-            type="text"
-            placeholder="Requirements / constraints"
-            class="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs outline-none focus:border-sky-400"
-          />
-        </div>
-
-        <div class="flex items-center justify-between gap-2 border-t border-slate-100 bg-slate-50/80 px-2.5 py-1.5">
-          <div class="flex items-center gap-2">
-            <button
-              type="button"
-              class="inline-flex items-center gap-0.5 rounded-lg px-1.5 py-1 text-[10px] font-semibold text-slate-500 hover:bg-slate-200/60"
-              @click="showQuickOptions = !showQuickOptions"
-            >
-              <ChevronDown v-if="showQuickOptions" class="h-3 w-3" />
-              <ChevronRight v-else class="h-3 w-3" />
-              <span>Options</span>
-            </button>
-            <button
-              type="button"
-              class="inline-flex items-center gap-1 rounded-lg px-1.5 py-1 text-[10px] font-semibold text-sky-600 hover:bg-sky-50"
-              @click="store.openPanel('taskCenter')"
-            >
-              <Kanban class="h-3 w-3" />
-              <span>Task Board</span>
-            </button>
-          </div>
-
+      <div class="space-y-1.5">
+        <div class="flex items-center gap-1 rounded-xl bg-slate-200/65 p-1">
           <button
-            type="submit"
-            class="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-1 text-[11px] font-semibold text-white transition hover:bg-emerald-700 disabled:opacity-50"
-            :disabled="dispatching || !quickTitle.trim() || !agent.projectId"
+            type="button"
+            class="flex flex-1 items-center justify-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold transition"
+            :class="
+              executionMode === 'antigravity_session'
+                ? 'bg-white text-emerald-700 shadow-xs'
+                : isConnectedAntigravity
+                  ? 'text-slate-600 hover:text-slate-900'
+                  : 'text-slate-400'
+            "
+            :disabled="!isConnectedAntigravity"
+            @click="selectMode('antigravity_session')"
           >
-            <Send class="h-3 w-3" />
-            <span>{{ dispatching ? 'Sending…' : 'Dispatch' }}</span>
+            <Sparkles class="h-3 w-3" />
+            <span>Antigravity 新会话</span>
+          </button>
+          <button
+            type="button"
+            class="flex flex-1 items-center justify-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold transition"
+            :class="
+              executionMode === 'current_session_inbox'
+                ? 'bg-white text-indigo-700 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            "
+            @click="selectMode('current_session_inbox')"
+          >
+            <Inbox class="h-3 w-3" />
+            <span>当前会话队列</span>
           </button>
         </div>
-      </form>
+
+        <form
+          class="overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-xs focus-within:border-sky-400"
+          @submit.prevent="onQuickDispatch"
+        >
+          <div class="border-b border-slate-100 px-3 pt-2.5 pb-1.5">
+            <input
+              v-model="quickTitle"
+              type="text"
+              required
+              placeholder="Task Title (saved on Task Board)…"
+              class="w-full bg-transparent text-xs font-semibold text-slate-900 placeholder:font-normal placeholder:text-slate-400 outline-none"
+            />
+          </div>
+
+          <div class="px-3 py-1.5">
+            <textarea
+              v-model="quickPrompt"
+              rows="2"
+              :placeholder="`Message ${agent.name}… (⌘/Ctrl + Enter to submit)`"
+              class="w-full resize-none bg-transparent text-xs text-slate-700 placeholder:text-slate-400 outline-none"
+              @keydown="onQuickPromptKeydown"
+            />
+          </div>
+
+          <div v-if="showQuickOptions" class="grid grid-cols-1 gap-2 border-t border-slate-100 bg-slate-50/60 px-3 py-2 sm:grid-cols-2">
+            <input
+              v-model="quickCommand"
+              type="text"
+              placeholder="Optional CLI cmd (e.g., npm test)"
+              class="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-mono text-[11px] outline-none focus:border-sky-400"
+            />
+            <input
+              v-model="quickRequirements"
+              type="text"
+              placeholder="Requirements / constraints"
+              class="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs outline-none focus:border-sky-400"
+            />
+          </div>
+
+          <div class="flex items-center justify-between gap-2 border-t border-slate-100 bg-slate-50/80 px-2.5 py-1.5">
+            <div class="flex items-center gap-2">
+              <button
+                type="button"
+                class="inline-flex items-center gap-0.5 rounded-lg px-1.5 py-1 text-[10px] font-semibold text-slate-500 hover:bg-slate-200/60"
+                @click="showQuickOptions = !showQuickOptions"
+              >
+                <ChevronDown v-if="showQuickOptions" class="h-3 w-3" />
+                <ChevronRight v-else class="h-3 w-3" />
+                <span>Options</span>
+              </button>
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 rounded-lg px-1.5 py-1 text-[10px] font-semibold text-sky-600 hover:bg-sky-50"
+                @click="store.openPanel('taskCenter')"
+              >
+                <Kanban class="h-3 w-3" />
+                <span>Task Board</span>
+              </button>
+            </div>
+
+            <button
+              type="submit"
+              class="inline-flex items-center gap-1.5 rounded-xl px-3 py-1 text-[11px] font-semibold text-white transition disabled:opacity-50"
+              :class="
+                executionMode === 'current_session_inbox'
+                  ? 'bg-indigo-600 hover:bg-indigo-700'
+                  : 'bg-emerald-600 hover:bg-emerald-700'
+              "
+              :disabled="dispatching || !quickTitle.trim() || !agent.projectId"
+            >
+              <Inbox v-if="executionMode === 'current_session_inbox'" class="h-3 w-3" />
+              <Send v-else class="h-3 w-3" />
+              <span>
+                {{
+                  dispatching
+                    ? 'Sending…'
+                    : executionMode === 'current_session_inbox'
+                      ? 'Queue'
+                      : 'Dispatch'
+                }}
+              </span>
+            </button>
+          </div>
+        </form>
+
+        <p v-if="isCliWithoutCommand" class="px-1 text-[10px] text-slate-500">
+          CLI Agent 需在 Options 填写命令；或切换 Antigravity 新会话 / 当前会话队列
+        </p>
+      </div>
 
       <!-- Live Streaming Execution Logs -->
       <div>
@@ -408,7 +517,22 @@ function logLevelClass(level: string): string {
             class="flex items-center justify-between gap-2 rounded-lg border border-slate-200/70 bg-white/80 px-2.5 py-1.5"
           >
             <div class="min-w-0">
-              <div class="truncate font-medium text-slate-800">{{ t.title }}</div>
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="truncate font-medium text-slate-800">{{ t.title }}</span>
+                <span
+                  v-if="t.dispatchMode === 'current_session_inbox'"
+                  class="rounded bg-indigo-50 px-1.5 py-0.2 text-[9px] font-bold text-indigo-700"
+                >
+                  📥 队列
+                </span>
+                <span
+                  v-else-if="t.externalSessionId"
+                  class="rounded bg-emerald-50 px-1.5 py-0.2 font-mono text-[9px] font-bold text-emerald-700"
+                  :title="`[Office] ${t.title} — open in Antigravity sidebar`"
+                >
+                  AGY: {{ t.externalSessionId.slice(0, 8) }}
+                </span>
+              </div>
               <div v-if="t.resultSummary || t.errorMessage" class="truncate text-[10px] text-slate-500">
                 {{ t.errorMessage || t.resultSummary }}
               </div>

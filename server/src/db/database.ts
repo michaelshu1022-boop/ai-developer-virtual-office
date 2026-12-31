@@ -10,6 +10,7 @@ import type {
   AgentLog,
   AgentStatus,
   ConnectionMode,
+  DispatchMode,
   GitCommit,
   GitFileChange,
   LogLevel,
@@ -191,6 +192,8 @@ export class OfficeDatabase {
         requirements TEXT NOT NULL DEFAULT '',
         allow_modify_other_files INTEGER NOT NULL DEFAULT 0,
         command TEXT,
+        dispatch_mode TEXT NOT NULL DEFAULT 'auto',
+        external_session_id TEXT,
         result_summary TEXT,
         error_message TEXT,
         retry_count INTEGER NOT NULL DEFAULT 0,
@@ -241,6 +244,7 @@ export class OfficeDatabase {
     `);
 
     this.ensureProjectColumns();
+    this.ensureTaskColumns();
 
     const existingSettings = this.db
       .prepare('SELECT value FROM settings WHERE key = ?')
@@ -258,6 +262,17 @@ export class OfficeDatabase {
     }
     if (!names.has('source')) {
       this.db.exec("ALTER TABLE projects ADD COLUMN source TEXT NOT NULL DEFAULT 'local'");
+    }
+  }
+
+  private ensureTaskColumns(): void {
+    const cols = this.db.prepare('PRAGMA table_info(tasks)').all() as Array<{ name: string }>;
+    const names = new Set(cols.map((c) => c.name));
+    if (!names.has('dispatch_mode')) {
+      this.db.exec("ALTER TABLE tasks ADD COLUMN dispatch_mode TEXT NOT NULL DEFAULT 'auto'");
+    }
+    if (!names.has('external_session_id')) {
+      this.db.exec('ALTER TABLE tasks ADD COLUMN external_session_id TEXT');
     }
   }
 
@@ -830,6 +845,8 @@ export class OfficeDatabase {
       requirements: String(row.requirements ?? ''),
       allowModifyOtherFiles: Boolean(row.allow_modify_other_files),
       command: (row.command as string | null) ?? null,
+      dispatchMode: ((row.dispatch_mode as DispatchMode | null) ?? 'auto'),
+      externalSessionId: (row.external_session_id as string | null) ?? null,
       resultSummary: (row.result_summary as string | null) ?? null,
       errorMessage: (row.error_message as string | null) ?? null,
       retryCount: Number(row.retry_count ?? 0),
@@ -862,6 +879,18 @@ export class OfficeDatabase {
     return rows.map((r) => this.mapTaskRow(r));
   }
 
+  public listInboxTasks(): Task[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM tasks
+         WHERE dispatch_mode = 'current_session_inbox'
+           AND status IN ('pending', 'in_progress')
+         ORDER BY created_at DESC, rowid DESC`
+      )
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapTaskRow(r));
+  }
+
   public getTask(id: string): Task | null {
     const row = this.db.prepare('SELECT * FROM tasks WHERE id = ?').get(id) as
       | Record<string, unknown>
@@ -888,6 +917,8 @@ export class OfficeDatabase {
     requirements?: string;
     allowModifyOtherFiles?: boolean;
     command?: string | null;
+    dispatchMode?: DispatchMode;
+    externalSessionId?: string | null;
     timeoutSeconds?: number;
   }): Task {
     const id = input.id ?? `task_${randomUUID().slice(0, 8)}`;
@@ -898,9 +929,9 @@ export class OfficeDatabase {
       .prepare(
         `INSERT INTO tasks (
           id, title, description, project_id, agent_id, parent_task_id, status, priority,
-          requirements, allow_modify_other_files, command, result_summary, error_message,
-          retry_count, timeout_seconds, created_at, started_at, completed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, ?, ?, NULL, NULL)`
+          requirements, allow_modify_other_files, command, dispatch_mode, external_session_id,
+          result_summary, error_message, retry_count, timeout_seconds, created_at, started_at, completed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, ?, ?, NULL, NULL)`
       )
       .run(
         id,
@@ -914,6 +945,8 @@ export class OfficeDatabase {
         input.requirements ?? '',
         input.allowModifyOtherFiles ? 1 : 0,
         input.command ?? null,
+        input.dispatchMode ?? 'auto',
+        input.externalSessionId ?? null,
         input.timeoutSeconds ?? settings.defaultTaskTimeoutSeconds,
         now
       );
@@ -933,6 +966,8 @@ export class OfficeDatabase {
       requirements: string;
       allowModifyOtherFiles: boolean;
       command: string | null;
+      dispatchMode: DispatchMode;
+      externalSessionId: string | null;
       resultSummary: string | null;
       errorMessage: string | null;
       retryCount: number;
@@ -955,6 +990,8 @@ export class OfficeDatabase {
           requirements = ?,
           allow_modify_other_files = ?,
           command = ?,
+          dispatch_mode = ?,
+          external_session_id = ?,
           result_summary = ?,
           error_message = ?,
           retry_count = ?,
@@ -972,6 +1009,10 @@ export class OfficeDatabase {
         patch.requirements ?? existing.requirements,
         (patch.allowModifyOtherFiles ?? existing.allowModifyOtherFiles) ? 1 : 0,
         patch.command !== undefined ? patch.command : existing.command,
+        patch.dispatchMode ?? existing.dispatchMode ?? 'auto',
+        patch.externalSessionId !== undefined
+          ? patch.externalSessionId
+          : (existing.externalSessionId ?? null),
         patch.resultSummary !== undefined ? patch.resultSummary : existing.resultSummary,
         patch.errorMessage !== undefined ? patch.errorMessage : existing.errorMessage,
         patch.retryCount ?? existing.retryCount,

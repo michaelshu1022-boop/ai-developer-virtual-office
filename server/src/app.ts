@@ -5,6 +5,7 @@ import type {
   CreateAgentInput,
   CreateProjectInput,
   CreateTaskInput,
+  LogLevel,
   TaskStatus,
   UpdateAgentInput,
   UpdateProjectInput,
@@ -367,8 +368,60 @@ export async function createApp(options?: CreateAppOptions): Promise<{
         error: `Cross-project agent assignment is not allowed: agent "${agent.name}" belongs to a different project.`,
       });
     }
+    if (task.dispatchMode === 'current_session_inbox') {
+      return reply.code(400).send({
+        error:
+          'Current Session Inbox tasks stay queued until claimed via POST /api/inbox/:taskId/claim.',
+      });
+    }
     office.tasks.dispatchTaskInBackground(task.id);
     return { dispatched: true, task: office.db.getTask(task.id) ?? task };
+  });
+
+  // Current Session Inbox Queue
+  app.get('/api/inbox', async () => {
+    return { tasks: office.tasks.listInboxTasks() };
+  });
+
+  app.post<{ Params: { taskId: string } }>('/api/inbox/:taskId/claim', async (req, reply) => {
+    const claimed = office.tasks.claimInboxTask(req.params.taskId);
+    if (!claimed) return reply.code(404).send({ error: 'Task not found' });
+    return claimed;
+  });
+
+  app.post<{
+    Params: { taskId: string };
+    Body: { level?: LogLevel; message?: string };
+  }>('/api/inbox/:taskId/log', async (req, reply) => {
+    if (!req.body?.message?.trim()) {
+      return reply.code(400).send({ error: 'message is required' });
+    }
+    try {
+      const log = office.tasks.appendInboxTaskLog(req.params.taskId, {
+        level: req.body.level,
+        message: req.body.message,
+      });
+      if (!log) return reply.code(404).send({ error: 'Task not found' });
+      return reply.code(201).send(log);
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post<{
+    Params: { taskId: string };
+    Body: { success?: boolean; summary?: string; errorMessage?: string };
+  }>('/api/inbox/:taskId/complete', async (req, reply) => {
+    if (typeof req.body?.success !== 'boolean') {
+      return reply.code(400).send({ error: 'success (boolean) is required' });
+    }
+    const completed = office.tasks.completeInboxTask(req.params.taskId, {
+      success: req.body.success,
+      summary: req.body.summary,
+      errorMessage: req.body.errorMessage,
+    });
+    if (!completed) return reply.code(404).send({ error: 'Task not found' });
+    return completed;
   });
 
   app.post<{ Params: { id: string } }>('/api/tasks/:id/stop', async (req, reply) => {

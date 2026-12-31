@@ -354,7 +354,13 @@ export function drawTaskBoardCanvas(canvas: HTMLCanvasElement, tasks: Task[], pr
 
       ctx.fillStyle = '#0f172a'
       ctx.font = `600 16px ${UI_FONT}`
-      const title = truncateToWidth(ctx, task.title || '(Untitled Task)', colW - 44)
+      const tagPrefix =
+        task.dispatchMode === 'current_session_inbox'
+          ? '[队列] '
+          : task.externalSessionId
+            ? '[AGY] '
+            : ''
+      const title = truncateToWidth(ctx, `${tagPrefix}${task.title || '(Untitled Task)'}`, colW - 44)
       ctx.fillText(title, x + 24, cy + 34)
 
       ctx.fillStyle = '#64748b'

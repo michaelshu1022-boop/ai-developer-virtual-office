@@ -777,3 +777,264 @@ test('Strict project-scoped agent validation (400), task.title persistence on an
   }
 });
 
+test('CliAdapter refuses to fake-complete without command/template; AntigravityAdapter saves externalSessionId and waits for real RUN_STATE_RUNNING -> RUN_STATE_IDLE', async () => {
+  const prevAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
+  const prevToken = process.env.ANTIGRAVITY_CSRF_TOKEN;
+  const prevPoll = process.env.ANTIGRAVITY_POLL_INTERVAL_MS;
+  const prevIdleConfirm = process.env.ANTIGRAVITY_IDLE_CONFIRM_MS;
+  const prevNoStart = process.env.ANTIGRAVITY_NO_START_TIMEOUT_MS;
+
+  const workDir = createTempDir('office-real-exec-');
+  let getPollCount = 0;
+
+  const mockServer = createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (req.url?.endsWith('/CreateConversation')) {
+      res.end(
+        JSON.stringify({
+          conversation: {
+            conversationId: 'conv-real-exec-888',
+            state: {
+              runState: 'RUN_STATE_IDLE',
+              summary: '',
+              updateTime: '2026-12-31T12:00:00Z',
+            },
+          },
+        })
+      );
+    } else if (req.url?.endsWith('/GetConversation')) {
+      getPollCount++;
+      if (getPollCount <= 2) {
+        // First 2 polls remain RUN_STATE_IDLE with unchanged summary/updateTime — must NOT prematurely complete!
+        res.end(
+          JSON.stringify({
+            conversationId: 'conv-real-exec-888',
+            state: {
+              runState: 'RUN_STATE_IDLE',
+              summary: '',
+              updateTime: '2026-12-31T12:00:00Z',
+            },
+          })
+        );
+      } else if (getPollCount === 3) {
+        res.end(
+          JSON.stringify({
+            conversationId: 'conv-real-exec-888',
+            state: {
+              runState: 'RUN_STATE_RUNNING',
+              summary: 'Editing files in workspace',
+              updateTime: '2026-12-31T12:00:05Z',
+            },
+          })
+        );
+      } else {
+        res.end(
+          JSON.stringify({
+            conversationId: 'conv-real-exec-888',
+            state: {
+              runState: 'RUN_STATE_IDLE',
+              summary: 'Implemented real feature cleanly',
+              updateTime: '2026-12-31T12:00:12Z',
+            },
+          })
+        );
+      }
+    } else {
+      res.end(JSON.stringify({ conversations: [] }));
+    }
+  });
+
+  await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', () => resolve()));
+  const addr = mockServer.address();
+  assert.ok(addr && typeof addr === 'object');
+
+  process.env.ANTIGRAVITY_LS_ADDRESS = `127.0.0.1:${addr.port}`;
+  process.env.ANTIGRAVITY_CSRF_TOKEN = 'real-exec-token';
+  process.env.ANTIGRAVITY_POLL_INTERVAL_MS = '60';
+  process.env.ANTIGRAVITY_IDLE_CONFIRM_MS = '600';
+  process.env.ANTIGRAVITY_NO_START_TIMEOUT_MS = '1800';
+
+  const { app, office } = await createApp({
+    dbPath: ':memory:',
+    skipInitialScan: true,
+    disablePolling: true,
+  });
+
+  try {
+    const projRes = await app.inject({
+      method: 'POST',
+      url: '/api/projects',
+      payload: { name: 'Real Exec Studio', path: workDir },
+    });
+    const project = projRes.json() as { id: string; agentIds: string[] };
+    const cliAgentId = project.agentIds[0];
+
+    // 1. CliAdapter without explicit command or commandTemplate MUST fail honestly (never fake echo!)
+    const cliNoCmdRes = await app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      payload: {
+        title: 'Natural language prompt sent to bare CLI agent',
+        projectId: project.id,
+        agentId: cliAgentId,
+        dispatchMode: 'cli',
+      },
+    });
+    assert.equal(cliNoCmdRes.statusCode, 201);
+    const cliTask = (cliNoCmdRes.json() as { task: { id: string } }).task;
+    await office.tasks.waitForTask(cliTask.id);
+    const failedCliTask = office.db.getTask(cliTask.id)!;
+    assert.equal(failedCliTask.status, 'failed');
+    assert.match(failedCliTask.errorMessage ?? '', /No CLI command configured/);
+
+    // 2. Add a connected_real Antigravity agent to the same project and verify default auto-selection prefers it
+    const agAgent = office.db.createAgent({
+      name: 'AGY Lead',
+      role: 'Antigravity Agent',
+      projectId: project.id,
+      adapterType: 'antigravity',
+      connectionMode: 'connected_real',
+      sessionId: 'conv-existing-lead',
+      workDir,
+    });
+
+    const agTaskRes = await app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      payload: {
+        title: 'Build real dashboard chart',
+        description: 'Run inside Antigravity session',
+        projectId: project.id,
+        dispatchMode: 'antigravity_session',
+        timeoutSeconds: 30,
+      },
+    });
+    assert.equal(agTaskRes.statusCode, 201);
+    const agTask = (agTaskRes.json() as { task: { id: string; agentId: string } }).task;
+    assert.equal(agTask.agentId, agAgent.id, 'Should auto-prefer connected_real Antigravity agent');
+
+    // Wait briefly (after 1st early idle poll) — must STILL be in_progress and have externalSessionId saved!
+    await new Promise((r) => setTimeout(r, 110));
+    const midTask = office.db.getTask(agTask.id)!;
+    assert.equal(midTask.status, 'in_progress', 'Must NOT prematurely complete on early RUN_STATE_IDLE');
+    assert.equal(midTask.externalSessionId, 'conv-real-exec-888');
+
+    // Wait for RUN_STATE_RUNNING (poll 3) -> RUN_STATE_IDLE (poll 4)
+    await office.tasks.waitForTask(agTask.id);
+    const doneAgTask = office.db.getTask(agTask.id)!;
+    assert.equal(doneAgTask.status, 'completed');
+    assert.equal(doneAgTask.externalSessionId, 'conv-real-exec-888');
+    assert.ok(doneAgTask.resultSummary?.includes('Implemented real feature cleanly'));
+    assert.ok(getPollCount >= 4, 'Should have waited through early idle polls until real run finished');
+  } finally {
+    await app.close();
+    await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+    rmSync(workDir, { recursive: true, force: true });
+    if (prevAddr !== undefined) process.env.ANTIGRAVITY_LS_ADDRESS = prevAddr;
+    else delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    if (prevToken !== undefined) process.env.ANTIGRAVITY_CSRF_TOKEN = prevToken;
+    else delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+    if (prevPoll !== undefined) process.env.ANTIGRAVITY_POLL_INTERVAL_MS = prevPoll;
+    else delete process.env.ANTIGRAVITY_POLL_INTERVAL_MS;
+    if (prevIdleConfirm !== undefined) process.env.ANTIGRAVITY_IDLE_CONFIRM_MS = prevIdleConfirm;
+    else delete process.env.ANTIGRAVITY_IDLE_CONFIRM_MS;
+    if (prevNoStart !== undefined) process.env.ANTIGRAVITY_NO_START_TIMEOUT_MS = prevNoStart;
+    else delete process.env.ANTIGRAVITY_NO_START_TIMEOUT_MS;
+  }
+});
+
+test('Current Session Inbox lifecycle: stays pending -> GET /api/inbox -> claim -> log -> complete', async () => {
+  const workDir = createTempDir('office-inbox-test-');
+  const { app, office } = await createApp({
+    dbPath: ':memory:',
+    skipInitialScan: true,
+    disablePolling: true,
+  });
+
+  try {
+    const projRes = await app.inject({
+      method: 'POST',
+      url: '/api/projects',
+      payload: { name: 'Inbox Project', path: workDir },
+    });
+    const project = projRes.json() as { id: string; agentIds: string[] };
+    const agentId = project.agentIds[0];
+
+    // 1. Create inbox task — must stay pending and never fake-complete!
+    const createRes = await app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      payload: {
+        title: 'Review API contract in current chat',
+        description: 'Queue this for my active Antigravity conversation',
+        projectId: project.id,
+        agentId,
+        dispatchMode: 'current_session_inbox',
+      },
+    });
+    assert.equal(createRes.statusCode, 201);
+    const created = (createRes.json() as { task: { id: string; status: string; dispatchMode: string } }).task;
+    assert.equal(created.status, 'pending');
+    assert.equal(created.dispatchMode, 'current_session_inbox');
+
+    // 2. GET /api/inbox returns the queued task
+    const inboxRes = await app.inject({ method: 'GET', url: '/api/inbox' });
+    assert.equal(inboxRes.statusCode, 200);
+    const inboxBody = inboxRes.json() as { tasks: Array<{ id: string; status: string }> };
+    assert.equal(inboxBody.tasks.length, 1);
+    assert.equal(inboxBody.tasks[0].id, created.id);
+
+    // 3. POST /api/inbox/:taskId/claim transitions task -> in_progress & agent -> working
+    const claimRes = await app.inject({
+      method: 'POST',
+      url: `/api/inbox/${created.id}/claim`,
+    });
+    assert.equal(claimRes.statusCode, 200);
+    const claimed = claimRes.json() as {
+      task: { status: string; startedAt: string | null };
+      agent: { status: string; currentTaskId: string | null };
+    };
+    assert.equal(claimed.task.status, 'in_progress');
+    assert.ok(claimed.task.startedAt);
+    assert.equal(claimed.agent.status, 'working');
+    assert.equal(claimed.agent.currentTaskId, created.id);
+
+    // 4. POST /api/inbox/:taskId/log appends live log
+    const logRes = await app.inject({
+      method: 'POST',
+      url: `/api/inbox/${created.id}/log`,
+      payload: { level: 'info', message: 'Reviewed routes and verified schemas.' },
+    });
+    assert.equal(logRes.statusCode, 201);
+    const logs = office.db.listAgentLogs(agentId, 50, created.id);
+    assert.ok(logs.some((l) => l.message.includes('Reviewed routes and verified schemas.')));
+
+    // 5. POST /api/inbox/:taskId/complete marks completed, updates progress to 100%, clears inbox
+    const completeRes = await app.inject({
+      method: 'POST',
+      url: `/api/inbox/${created.id}/complete`,
+      payload: { success: true, summary: 'Finished review cleanly in active chat.' },
+    });
+    assert.equal(completeRes.statusCode, 200);
+    const completed = completeRes.json() as {
+      task: { status: string; resultSummary: string | null };
+      agent: { status: string; currentTaskId: string | null };
+      project: { progressPercent: number | null; progressStatus: string };
+    };
+    assert.equal(completed.task.status, 'completed');
+    assert.equal(completed.task.resultSummary, 'Finished review cleanly in active chat.');
+    assert.equal(completed.agent.status, 'completed');
+    assert.equal(completed.agent.currentTaskId, null);
+    assert.equal(completed.project.progressPercent, 100);
+    assert.equal(completed.project.progressStatus, 'known');
+
+    const inboxAfter = (await app.inject({ method: 'GET', url: '/api/inbox' })).json() as {
+      tasks: unknown[];
+    };
+    assert.equal(inboxAfter.tasks.length, 0);
+  } finally {
+    await app.close();
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
