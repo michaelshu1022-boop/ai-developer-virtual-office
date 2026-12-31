@@ -164,7 +164,7 @@ export class CliAdapter implements AgentAdapter {
     return true;
   }
 
-  private buildCommand(ctx: AdapterTaskContext): { shellCmd: string; displayCmd: string } {
+  private buildCommand(ctx: AdapterTaskContext): { shellCmd: string; displayCmd: string } | null {
     const explicitCmd = ctx.task.command?.trim();
     if (explicitCmd) {
       return { shellCmd: explicitCmd, displayCmd: explicitCmd };
@@ -182,32 +182,18 @@ export class CliAdapter implements AgentAdapter {
       return { shellCmd: templated, displayCmd: templated };
     }
 
-    // Default safe, real workspace diagnostic execution inside workDir (zero fabrication!)
-    const safeTitle = shellEscape(ctx.task.title);
-    const safeReq = shellEscape(ctx.task.requirements || 'Inspect workspace context');
-    const script = [
-      `echo "[CLI Agent] Task: "${safeTitle}`,
-      `echo "[CLI Agent] Workdir: $(pwd)"`,
-      `echo "[CLI Agent] Requirements: "${safeReq}`,
-      `if [ -d .git ]; then`,
-      `  echo "[Git] Branch: $(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo detached)"`,
-      `  echo "[Git] Status summary:"`,
-      `  git status -s | head -n 20 || true`,
-      `  echo "[Git] Latest commit: $(git log -1 --oneline 2>/dev/null || echo none)"`,
-      `else`,
-      `  echo "[Workspace] Not a git repository; listing top-level entries:"`,
-      `  ls -la | head -n 20`,
-      `fi`,
-      `echo "[CLI Agent] Workspace inspection finished."`,
-    ].join('\n');
-
-    return {
-      shellCmd: script,
-      displayCmd: `workspace-inspect (${ctx.workDir})`,
-    };
+    return null;
   }
 
   public async dispatchTask(ctx: AdapterTaskContext): Promise<AdapterTaskResult> {
+    const built = this.buildCommand(ctx);
+    if (!built) {
+      const msg =
+        'No CLI command configured for this Spawned CLI agent. Enter a shell command in Options, switch to an Antigravity agent (launches a real Antigravity session), or use "Current Session Inbox" to queue this task for your active chat.';
+      this.emitLog(ctx.agent.id, ctx.task.id, 'error', msg, ctx.onLog);
+      return { success: false, summary: '', errorMessage: msg };
+    }
+
     const workDir = resolve(ctx.workDir);
     if (!existsSync(workDir)) {
       const msg = `Working directory does not exist: ${workDir}`;
@@ -215,7 +201,7 @@ export class CliAdapter implements AgentAdapter {
       return { success: false, summary: '', errorMessage: msg };
     }
 
-    const { shellCmd, displayCmd } = this.buildCommand(ctx);
+    const { shellCmd, displayCmd } = built;
     ctx.onStatus('thinking');
     this.emitLog(
       ctx.agent.id,

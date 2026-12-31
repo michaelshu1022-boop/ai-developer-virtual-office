@@ -547,7 +547,11 @@ export const useOfficeStore = defineStore('office', () => {
     }
     if (created?.id) {
       upsertById(tasks.value, created)
-      soundEngine.playTaskDispatched()
+      if (created.dispatchMode === 'current_session_inbox') {
+        soundEngine.playInteract()
+      } else {
+        soundEngine.playTaskDispatched()
+      }
     }
     if (Array.isArray(res.subTasks)) {
       for (const st of res.subTasks) {
@@ -586,6 +590,18 @@ export const useOfficeStore = defineStore('office', () => {
     await officeApi.deleteTask(id)
     tasks.value = tasks.value.filter((t) => t.id !== id)
     recomputeOverviewFallback()
+  }
+
+  async function completeInboxTask(
+    taskId: string,
+    input: { success: boolean; summary?: string; errorMessage?: string }
+  ) {
+    const res = await officeApi.completeInboxTask(taskId, input)
+    if (res.task?.id) upsertById(tasks.value, res.task)
+    if (res.agent?.id) upsertById(agents.value, res.agent)
+    if (res.project?.id) upsertById(projects.value, res.project)
+    recomputeOverviewFallback()
+    return res.task
   }
 
   async function endMeeting(id: string) {
@@ -641,6 +657,7 @@ export const useOfficeStore = defineStore('office', () => {
     stopTask,
     retryTask,
     deleteTask,
+    completeInboxTask,
     endMeeting,
   }
 })

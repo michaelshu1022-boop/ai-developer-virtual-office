@@ -18,6 +18,7 @@ export interface AdapterTaskContext {
   timeoutSeconds: number;
   onLog: (level: AgentLog['level'], message: string) => void;
   onStatus: (status: AgentStatus) => void;
+  onSessionCreated?: (sessionId: string) => void;
 }
 
 export interface AdapterTaskResult {

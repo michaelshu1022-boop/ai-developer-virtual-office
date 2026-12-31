@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { Kanban, PlusCircle, Play, Square, RotateCcw, Trash2 } from 'lucide-vue-next'
-import type { TaskStatus } from '@shared/types'
+import { Kanban, PlusCircle, Play, Square, RotateCcw, Trash2, Copy, CheckCircle2 } from 'lucide-vue-next'
+import type { Task, TaskStatus } from '@shared/types'
 import DraggablePanel from './DraggablePanel.vue'
 import { useOfficeStore } from '@/stores/officeStore'
 import { PRIORITY_META, TASK_STATUS_META } from '@/utils/format'
@@ -50,6 +50,39 @@ watch(
 
 function tasksForColumn(status: TaskStatus) {
   return filteredTasks.value.filter((t) => t.status === status)
+}
+
+async function copyInboxPrompt(task: Task) {
+  const projectName = store.projectById(task.projectId)?.name ?? 'Project'
+  const promptText = [
+    `请执行当前会话队列任务（Task ID: ${task.id}）：`,
+    `- 项目：${projectName}`,
+    `- 标题：${task.title}`,
+    task.description ? `- 任务内容：${task.description}` : '',
+    task.requirements ? `- 要求：${task.requirements}` : '',
+    `（完成后请调用 POST /api/inbox/${task.id}/complete 标记完成）`,
+  ]
+    .filter(Boolean)
+    .join('\n')
+
+  try {
+    await navigator.clipboard.writeText(promptText)
+    store.pushLocalToast('success', '已复制到剪贴板', `可直接粘贴到当前 Antigravity 对话执行：${task.title}`)
+  } catch {
+    store.pushLocalToast('warning', '复制失败', '浏览器未授予剪贴板权限，请手动复制任务标题与描述。')
+  }
+}
+
+async function markInboxComplete(task: Task) {
+  try {
+    await store.completeInboxTask(task.id, {
+      success: true,
+      summary: 'Marked completed from Task Board',
+    })
+    store.pushLocalToast('success', 'Task Completed', task.title)
+  } catch (err) {
+    store.pushLocalToast('error', 'Mark Complete Failed', err instanceof Error ? err.message : 'Error')
+  }
 }
 </script>
 
@@ -158,6 +191,33 @@ function tasksForColumn(status: TaskStatus) {
                 </template>
               </div>
 
+              <!-- Execution Mode / Real Antigravity Session Badges -->
+              <div
+                v-if="
+                  (task.dispatchMode === 'current_session_inbox' &&
+                    (task.status === 'pending' || task.status === 'in_progress')) ||
+                  task.externalSessionId
+                "
+                class="mt-1.5 flex flex-wrap items-center gap-1"
+              >
+                <span
+                  v-if="
+                    task.dispatchMode === 'current_session_inbox' &&
+                    (task.status === 'pending' || task.status === 'in_progress')
+                  "
+                  class="rounded-md border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[9px] font-bold text-indigo-700"
+                >
+                  📥 当前会话队列
+                </span>
+                <span
+                  v-if="task.externalSessionId"
+                  class="rounded-md border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 font-mono text-[9px] font-bold text-emerald-700"
+                  :title="`[Office] ${task.title} — Open in Antigravity sidebar`"
+                >
+                  AGY 会话: {{ task.externalSessionId.slice(0, 8) }}
+                </span>
+              </div>
+
               <p v-if="task.errorMessage" class="mt-1.5 rounded bg-rose-50 px-1.5 py-1 text-[10px] text-rose-700">
                 {{ task.errorMessage }}
               </p>
@@ -165,9 +225,35 @@ function tasksForColumn(status: TaskStatus) {
                 {{ task.resultSummary }}
               </p>
 
-              <div class="mt-2 flex items-center justify-end gap-1 border-t border-slate-100 pt-1.5">
+              <div class="mt-2 flex flex-wrap items-center justify-end gap-1 border-t border-slate-100 pt-1.5">
+                <template
+                  v-if="
+                    task.dispatchMode === 'current_session_inbox' &&
+                    (task.status === 'pending' || task.status === 'in_progress')
+                  "
+                >
+                  <button
+                    type="button"
+                    class="inline-flex items-center gap-0.5 rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700 hover:bg-indigo-100"
+                    title="Copy prompt for your active Antigravity conversation"
+                    @click="copyInboxPrompt(task)"
+                  >
+                    <Copy class="h-2.5 w-2.5" />
+                    <span>复制给当前对话</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="inline-flex items-center gap-0.5 rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 hover:bg-emerald-100"
+                    title="Mark inbox task completed"
+                    @click="markInboxComplete(task)"
+                  >
+                    <CheckCircle2 class="h-2.5 w-2.5" />
+                    <span>标记完成</span>
+                  </button>
+                </template>
+
                 <button
-                  v-if="task.status === 'pending'"
+                  v-if="task.status === 'pending' && task.dispatchMode !== 'current_session_inbox'"
                   type="button"
                   class="inline-flex items-center gap-0.5 rounded bg-sky-50 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700 hover:bg-sky-100"
                   title="Dispatch now"

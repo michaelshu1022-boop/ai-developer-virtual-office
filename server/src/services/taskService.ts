@@ -1,8 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import type {
   Agent,
+  AgentLog,
   CreateTaskInput,
+  DispatchMode,
+  LogLevel,
   MeetingSession,
+  Project,
   Task,
 } from '../../../shared/types.js';
 import type { OfficeDatabase } from '../db/database.js';
@@ -95,11 +99,37 @@ export class TaskService {
       throw new Error('Task title or description is required');
     }
 
+    const dispatchMode: DispatchMode = input.dispatchMode ?? 'auto';
+
     let resolvedAgentId = input.agentId ?? null;
     if (resolvedAgentId) {
-      this.validateAgentForProject(resolvedAgentId, project.id, project.name);
+      const validated = this.validateAgentForProject(resolvedAgentId, project.id, project.name);
+      if (dispatchMode === 'antigravity_session' && validated.adapterType !== 'antigravity') {
+        throw new Error(
+          `Antigravity session mode requires a connected Antigravity agent on project "${project.name}".`
+        );
+      }
     } else if (project.agentIds.length > 0) {
-      resolvedAgentId = project.agentIds[0];
+      const projectAgents = project.agentIds
+        .map((id) => this.db.getAgent(id))
+        .filter((a): a is Agent => a !== null);
+      const preferredAg = projectAgents.find(
+        (a) => a.adapterType === 'antigravity' && a.connectionMode === 'connected_real'
+      );
+      if (dispatchMode === 'antigravity_session') {
+        if (!preferredAg) {
+          throw new Error(
+            `No connected Antigravity agent found on project "${project.name}". Switch to Current Session Inbox or add an Antigravity agent.`
+          );
+        }
+        resolvedAgentId = preferredAg.id;
+      } else {
+        resolvedAgentId = preferredAg?.id ?? project.agentIds[0];
+      }
+    } else if (dispatchMode === 'antigravity_session') {
+      throw new Error(
+        `Project "${project.name}" has no Antigravity agent configured for Antigravity session mode.`
+      );
     }
 
     if (Array.isArray(input.subTasks) && input.subTasks.length > 0) {
@@ -121,6 +151,7 @@ export class TaskService {
       requirements: input.requirements?.trim() ?? '',
       allowModifyOtherFiles: Boolean(input.allowModifyOtherFiles),
       command: input.command?.trim() || null,
+      dispatchMode,
       timeoutSeconds: input.timeoutSeconds,
     });
 
@@ -130,7 +161,10 @@ export class TaskService {
       projectId: task.projectId,
       agentId: task.agentId,
       taskId: task.id,
-      title: `Task created: ${task.title}`,
+      title:
+        dispatchMode === 'current_session_inbox'
+          ? `Queued for Current Session: ${task.title}`
+          : `Task created: ${task.title}`,
       detail: task.description || `Priority: ${task.priority}`,
       severity: 'info',
     });
@@ -150,6 +184,7 @@ export class TaskService {
           requirements: sub.requirements?.trim() ?? input.requirements ?? '',
           allowModifyOtherFiles: Boolean(input.allowModifyOtherFiles),
           command: sub.command?.trim() || null,
+          dispatchMode,
           timeoutSeconds: input.timeoutSeconds,
         });
         subTasks.push(subTask);
@@ -158,6 +193,36 @@ export class TaskService {
       meeting = this.syncMeetingForParentTask(task.id);
     } else if (task.parentTaskId) {
       meeting = this.syncMeetingForParentTask(task.parentTaskId);
+    }
+
+    if (dispatchMode === 'current_session_inbox') {
+      if (task.agentId) {
+        const log = this.db.appendLog({
+          agentId: task.agentId,
+          taskId: task.id,
+          level: 'system',
+          message:
+            'Queued in Current Session Inbox — waiting for active Antigravity conversation to claim & execute.',
+        });
+        this.hub.emit('log:append', log);
+        const touchedAgent = this.db.updateAgent(task.agentId, {
+          lastActivityAt: new Date().toISOString(),
+        });
+        if (touchedAgent) {
+          this.hub.emit('agent:update', touchedAgent);
+        }
+      }
+      this.emitNotification('info', 'Queued for Current Session', task.title, {
+        projectId: task.projectId,
+        agentId: task.agentId,
+        taskId: task.id,
+      });
+      this.emitProjectAndOverview(task.projectId);
+      return {
+        task: this.db.getTask(task.id) ?? task,
+        subTasks: subTasks.map((s) => this.db.getTask(s.id) ?? s),
+        meeting,
+      };
     }
 
     this.emitProjectAndOverview(task.projectId);
@@ -329,13 +394,26 @@ export class TaskService {
       timeoutSeconds: startedTask.timeoutSeconds,
       onLog: logCallback,
       onStatus: statusCallback,
+      onSessionCreated: (sessionId) => {
+        const withSession = this.db.updateTask(startedTask.id, {
+          externalSessionId: sessionId,
+        });
+        if (withSession) {
+          this.hub.emit('task:update', withSession);
+        }
+      },
     });
 
     const finishedAt = new Date().toISOString();
     const finalStatus = result.success ? 'completed' : 'failed';
+    const currentTaskState = this.db.getTask(startedTask.id);
 
     const completedTask = this.db.updateTask(startedTask.id, {
       status: finalStatus,
+      externalSessionId:
+        result.sessionId !== undefined
+          ? result.sessionId
+          : (currentTaskState?.externalSessionId ?? null),
       resultSummary: result.summary || null,
       errorMessage: result.success ? null : result.errorMessage || 'Task failed',
       completedAt: finishedAt,
@@ -350,7 +428,7 @@ export class TaskService {
 
     const finishedAgent = this.db.updateAgent(agent.id, {
       status: agentFinalStatus,
-      sessionId: result.sessionId !== undefined ? result.sessionId : agent.sessionId,
+      sessionId: agent.sessionId ?? (result.sessionId ?? null),
       currentTaskId: null,
       currentTaskTitle: null,
       taskStartedAt: null,
@@ -461,11 +539,180 @@ export class TaskService {
       severity: 'info',
     });
 
+    if (updated.dispatchMode === 'current_session_inbox') {
+      if (updated.agentId) {
+        const log = this.db.appendLog({
+          agentId: updated.agentId,
+          taskId: updated.id,
+          level: 'system',
+          message: `Re-queued in Current Session Inbox (retry #${updated.retryCount}).`,
+        });
+        this.hub.emit('log:append', log);
+      }
+      this.emitProjectAndOverview(updated.projectId);
+      return this.db.getTask(updated.id) ?? updated;
+    }
+
     if (updated.agentId) {
       this.dispatchTaskInBackground(updated.id);
     }
     this.emitProjectAndOverview(updated.projectId);
     return this.db.getTask(updated.id) ?? updated;
+  }
+
+  // ---------------- CURRENT SESSION INBOX ----------------
+
+  public listInboxTasks(): Task[] {
+    return this.db.listInboxTasks();
+  }
+
+  public claimInboxTask(taskId: string): { task: Task; agent: Agent | null } | null {
+    const existing = this.db.getTask(taskId);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+
+    const task = this.db.updateTask(taskId, {
+      status: 'in_progress',
+      startedAt: existing.startedAt ?? now,
+      completedAt: null,
+      errorMessage: null,
+    })!;
+    this.hub.emit('task:update', task);
+
+    let agent: Agent | null = null;
+    if (task.agentId) {
+      agent = this.db.updateAgent(task.agentId, {
+        status: 'working',
+        currentTaskId: task.id,
+        currentTaskTitle: task.title,
+        taskStartedAt: now,
+        lastActivityAt: now,
+      });
+      if (agent) {
+        this.hub.emit('agent:update', agent);
+      }
+      const log = this.db.appendLog({
+        agentId: task.agentId,
+        taskId: task.id,
+        level: 'system',
+        message: 'Claimed from Current Session Inbox — active Antigravity conversation is executing this task.',
+      });
+      this.hub.emit('log:append', log);
+    }
+
+    this.recordActivity({
+      type: 'task',
+      projectId: task.projectId,
+      agentId: task.agentId,
+      taskId: task.id,
+      title: `Inbox task claimed: ${task.title}`,
+      detail: 'Active chat started executing queued task',
+      severity: 'info',
+    });
+
+    this.emitProjectAndOverview(task.projectId);
+    return { task, agent };
+  }
+
+  public appendInboxTaskLog(
+    taskId: string,
+    input: { level?: LogLevel; message: string }
+  ): AgentLog | null {
+    const task = this.db.getTask(taskId);
+    if (!task) return null;
+    const message = input.message.trim();
+    if (!message) {
+      throw new Error('Log message cannot be empty');
+    }
+
+    let targetAgentId = task.agentId;
+    if (!targetAgentId) {
+      const project = this.db.getProject(task.projectId);
+      targetAgentId = project?.agentIds[0] ?? null;
+    }
+    if (!targetAgentId) {
+      throw new Error(`Task ${taskId} has no assigned agent to attach logs to`);
+    }
+
+    const log = this.db.appendLog({
+      agentId: targetAgentId,
+      taskId: task.id,
+      level: input.level ?? 'info',
+      message,
+    });
+    this.hub.emit('log:append', log);
+    const agent = this.db.updateAgent(targetAgentId, {
+      lastActivityAt: new Date().toISOString(),
+    });
+    if (agent) {
+      this.hub.emit('agent:update', agent);
+    }
+    return log;
+  }
+
+  public completeInboxTask(
+    taskId: string,
+    input: { success: boolean; summary?: string; errorMessage?: string }
+  ): { task: Task; agent: Agent | null; project: Project | null } | null {
+    const existing = this.db.getTask(taskId);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    const success = Boolean(input.success);
+
+    const task = this.db.updateTask(taskId, {
+      status: success ? 'completed' : 'failed',
+      resultSummary: success ? (input.summary?.trim() || 'Completed via Current Session Inbox') : (input.summary?.trim() || null),
+      errorMessage: success ? null : (input.errorMessage?.trim() || 'Failed in Current Session Inbox'),
+      completedAt: now,
+    })!;
+    this.hub.emit('task:update', task);
+
+    let agent: Agent | null = null;
+    if (task.agentId) {
+      agent = this.db.updateAgent(task.agentId, {
+        status: success ? 'completed' : 'error',
+        currentTaskId: null,
+        currentTaskTitle: null,
+        taskStartedAt: null,
+        lastActivityAt: now,
+      });
+      if (agent) {
+        this.hub.emit('agent:update', agent);
+      }
+      const log = this.db.appendLog({
+        agentId: task.agentId,
+        taskId: task.id,
+        level: success ? 'system' : 'error',
+        message: success
+          ? `Inbox task completed: ${task.resultSummary}`
+          : `Inbox task failed: ${task.errorMessage}`,
+      });
+      this.hub.emit('log:append', log);
+    }
+
+    this.recordActivity({
+      type: 'task',
+      projectId: task.projectId,
+      agentId: task.agentId,
+      taskId: task.id,
+      title: success ? `Task completed: ${task.title}` : `Task failed: ${task.title}`,
+      detail: success ? (task.resultSummary ?? 'Completed') : (task.errorMessage ?? 'Failed'),
+      severity: success ? 'success' : 'error',
+    });
+
+    this.emitNotification(
+      success ? 'success' : 'error',
+      success ? 'Task Completed' : 'Task Failed',
+      `${agent?.name ?? 'Current Session'}: ${task.title}`,
+      { projectId: task.projectId, agentId: task.agentId, taskId: task.id }
+    );
+
+    const project = this.db.recomputeProjectProgress(task.projectId);
+    if (project) {
+      this.hub.emit('project:update', project);
+    }
+    void this.overviewBroadcaster();
+    return { task, agent, project };
   }
 
   public async stopAllRunning(): Promise<void> {

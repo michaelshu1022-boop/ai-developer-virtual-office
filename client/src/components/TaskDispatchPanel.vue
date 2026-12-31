@@ -10,8 +10,9 @@ import {
   Bot,
   Kanban,
   Sparkles,
+  Inbox,
 } from 'lucide-vue-next'
-import type { TaskPriority } from '@shared/types'
+import type { DispatchMode, TaskPriority } from '@shared/types'
 import DraggablePanel from './DraggablePanel.vue'
 import { useOfficeStore } from '@/stores/officeStore'
 import { CONNECTION_MODE_META } from '@/utils/format'
@@ -29,6 +30,8 @@ const projectId = ref(props.presetProjectId || store.projects[0]?.id || '')
 const agentId = ref(props.presetAgentId || '')
 const title = ref('')
 const description = ref('')
+const executionMode = ref<'antigravity_session' | 'current_session_inbox'>('current_session_inbox')
+const userPickedMode = ref(false)
 const showOptions = ref(false)
 const priority = ref<TaskPriority>('medium')
 const requirements = ref('')
@@ -46,11 +49,44 @@ const projectAgents = computed(() =>
   projectId.value ? store.agents.filter((a) => a.projectId === projectId.value) : []
 )
 
+const selectedAgent = computed(() =>
+  projectAgents.value.find((a) => a.id === agentId.value) ?? null
+)
+
+const hasConnectedAntigravityAgent = computed(() =>
+  projectAgents.value.some((a) => a.connectionMode === 'connected_real')
+)
+
+const isCliWithoutCommand = computed(
+  () =>
+    selectedAgent.value?.adapterType === 'cli' &&
+    !command.value.trim() &&
+    !selectedAgent.value.commandTemplate
+)
+
 function pickPreferredAgentId(list: typeof projectAgents.value, presetId?: string | null): string {
   if (presetId && list.some((a) => a.id === presetId)) return presetId
   const realConnected = list.find((a) => a.connectionMode === 'connected_real')
   if (realConnected) return realConnected.id
   return list[0]?.id ?? ''
+}
+
+function syncDefaultMode() {
+  if (userPickedMode.value) return
+  if (selectedAgent.value?.connectionMode === 'connected_real') {
+    executionMode.value = 'antigravity_session'
+  } else {
+    executionMode.value = 'current_session_inbox'
+  }
+}
+
+function selectMode(mode: 'antigravity_session' | 'current_session_inbox') {
+  userPickedMode.value = true
+  executionMode.value = mode
+  if (mode === 'antigravity_session') {
+    const agy = projectAgents.value.find((a) => a.connectionMode === 'connected_real')
+    if (agy) agentId.value = agy.id
+  }
 }
 
 function draftKey(pid: string) {
@@ -96,6 +132,8 @@ watch(
   ([pId, aId]) => {
     if (pId) projectId.value = pId
     agentId.value = pickPreferredAgentId(projectAgents.value, aId)
+    userPickedMode.value = false
+    syncDefaultMode()
   }
 )
 
@@ -114,7 +152,8 @@ watch(
   (nextPid) => {
     loadDraft(nextPid)
     agentId.value = pickPreferredAgentId(projectAgents.value, props.presetAgentId)
-    // Clear any sub-tasks whose agent no longer belongs to this project
+    userPickedMode.value = false
+    syncDefaultMode()
     subTasks.value = subTasks.value.filter((st) =>
       projectAgents.value.some((a) => a.id === st.agentId)
     )
@@ -128,9 +167,14 @@ watch(
     if (!list.some((a) => a.id === agentId.value)) {
       agentId.value = pickPreferredAgentId(list, props.presetAgentId)
     }
+    syncDefaultMode()
   },
   { immediate: true }
 )
+
+watch(selectedAgent, () => {
+  syncDefaultMode()
+})
 
 function addSubTask() {
   const fallbackAgent =
@@ -173,10 +217,18 @@ function onPromptKeydown(e: KeyboardEvent) {
 
 async function onSubmit() {
   if (!title.value.trim() || !projectId.value || !agentId.value) return
-  // Enforce project-scoped agent check on client too
   if (!projectAgents.value.some((a) => a.id === agentId.value)) {
     store.pushLocalToast('error', 'Invalid Agent', 'Selected agent does not belong to this project.')
     return
+  }
+
+  // Determine honest effective dispatchMode
+  let effectiveMode: DispatchMode = executionMode.value
+  if (command.value.trim() && selectedAgent.value?.adapterType === 'cli' && executionMode.value !== 'current_session_inbox') {
+    effectiveMode = 'cli'
+  } else if (executionMode.value === 'antigravity_session' && selectedAgent.value?.connectionMode !== 'connected_real') {
+    // If user didn't pick a connected Antigravity agent and has no CLI cmd, route safely to inbox
+    effectiveMode = command.value.trim() ? 'cli' : 'current_session_inbox'
   }
 
   submitting.value = true
@@ -199,24 +251,40 @@ async function onSubmit() {
       requirements: requirements.value.trim(),
       allowModifyOtherFiles: allowModifyOtherFiles.value,
       command: command.value.trim() || null,
-      dispatchImmediately: dispatchImmediately.value,
+      dispatchMode: effectiveMode,
+      dispatchImmediately: effectiveMode === 'current_session_inbox' ? false : dispatchImmediately.value,
       subTasks: validSubs.length > 0 ? validSubs : undefined,
     })
 
-    // Clear saved draft after successful dispatch
     title.value = ''
     description.value = ''
     localStorage.removeItem(draftKey(projectId.value))
 
-    store.pushLocalToast(
-      'success',
-      dispatchImmediately.value ? 'Task Dispatched' : 'Task Created',
-      created.title || savedTitle,
-      { actionLabel: 'Open Task Board', actionPanel: 'taskCenter' }
-    )
-    if (created.agentId) {
-      store.openPanel('agent', { targetId: created.agentId })
+    if (effectiveMode === 'current_session_inbox') {
+      store.pushLocalToast(
+        'info',
+        'Queued for Current Session',
+        created.title || savedTitle,
+        { actionLabel: 'Open Task Board', actionPanel: 'taskCenter' }
+      )
+    } else if (effectiveMode === 'antigravity_session') {
+      store.pushLocalToast(
+        'success',
+        'Antigravity Session Launched',
+        created.title || savedTitle,
+        { actionLabel: 'Open Task Board', actionPanel: 'taskCenter' }
+      )
+      if (created.agentId) store.openPanel('agent', { targetId: created.agentId })
+    } else {
+      store.pushLocalToast(
+        'success',
+        dispatchImmediately.value ? 'Task Dispatched' : 'Task Created',
+        created.title || savedTitle,
+        { actionLabel: 'Open Task Board', actionPanel: 'taskCenter' }
+      )
+      if (created.agentId) store.openPanel('agent', { targetId: created.agentId })
     }
+
     store.closePanel(props.panelId)
   } catch (err) {
     store.pushLocalToast('error', 'Task Dispatch Failed', err instanceof Error ? err.message : 'Error')
@@ -230,7 +298,7 @@ async function onSubmit() {
   <DraggablePanel
     title="Dispatch Task"
     :subtitle="selectedProject ? `Scoped to ${selectedProject.name}` : 'Select a project to assign its agent'"
-    :width="500"
+    :width="520"
     :initial-x="220"
     :initial-y="82"
     :z-index="zIndex"
@@ -268,9 +336,48 @@ async function onSubmit() {
         </select>
       </div>
 
+      <!-- 2-Pill Execution Mode Toggle -->
+      <div class="flex items-center gap-1.5 rounded-xl bg-slate-200/65 p-1">
+        <button
+          type="button"
+          class="flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition"
+          :class="
+            executionMode === 'antigravity_session'
+              ? 'bg-white text-emerald-700 shadow-xs'
+              : hasConnectedAntigravityAgent
+                ? 'text-slate-600 hover:text-slate-900'
+                : 'text-slate-400'
+          "
+          :disabled="!hasConnectedAntigravityAgent"
+          :title="
+            hasConnectedAntigravityAgent
+              ? 'Launch a real parallel Antigravity conversation in this project'
+              : 'No connected Antigravity agent in this project — use 当前会话队列 or enter a CLI command in Options'
+          "
+          @click="selectMode('antigravity_session')"
+        >
+          <Sparkles class="h-3.5 w-3.5" />
+          <span>Antigravity 新会话</span>
+        </button>
+
+        <button
+          type="button"
+          class="flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition"
+          :class="
+            executionMode === 'current_session_inbox'
+              ? 'bg-white text-indigo-700 shadow-xs'
+              : 'text-slate-600 hover:text-slate-900'
+          "
+          title="Queue task as Pending on Task Board for your active Antigravity chat to claim & execute"
+          @click="selectMode('current_session_inbox')"
+        >
+          <Inbox class="h-3.5 w-3.5" />
+          <span>当前会话队列</span>
+        </button>
+      </div>
+
       <!-- Clean Chat-Box Style Composer -->
       <div class="overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-xs focus-within:border-sky-400 focus-within:ring-2 focus-within:ring-sky-100">
-        <!-- Required Saved Task Title -->
         <div class="border-b border-slate-100 px-3 pt-2.5 pb-2">
           <input
             v-model="title"
@@ -281,18 +388,17 @@ async function onSubmit() {
           />
         </div>
 
-        <!-- Streamlined Task Prompt -->
         <div class="px-3 py-2">
           <textarea
             v-model="description"
             rows="3"
-            placeholder="Describe what you want this project's agent to do… (⌘/Ctrl + Enter to dispatch)"
+            placeholder="Describe what you want done… (⌘/Ctrl + Enter to submit)"
             class="w-full resize-none bg-transparent text-xs leading-relaxed text-slate-700 placeholder:text-slate-400 outline-none"
             @keydown="onPromptKeydown"
           />
         </div>
 
-        <!-- Inline Composer Footer: Project-Scoped Agent Chip + Dispatch -->
+        <!-- Inline Composer Footer -->
         <div class="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 bg-slate-50/80 px-2.5 py-2">
           <div v-if="projectAgents.length > 0" class="flex min-w-0 flex-1 items-center gap-1.5">
             <Bot class="h-3.5 w-3.5 shrink-0 text-emerald-600" />
@@ -307,7 +413,6 @@ async function onSubmit() {
             </select>
           </div>
 
-          <!-- Inline empty state when project has 0 agents (NEVER lists other projects' agents!) -->
           <div v-else class="flex flex-1 items-center justify-between gap-2 rounded-lg bg-amber-50 px-2 py-1 text-[11px] text-amber-800">
             <span>No agent in this project yet.</span>
             <button
@@ -322,14 +427,33 @@ async function onSubmit() {
 
           <button
             type="submit"
-            class="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-emerald-700 disabled:opacity-50"
+            class="inline-flex shrink-0 items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs transition disabled:opacity-50"
+            :class="
+              executionMode === 'current_session_inbox'
+                ? 'bg-indigo-600 hover:bg-indigo-700'
+                : 'bg-emerald-600 hover:bg-emerald-700'
+            "
             :disabled="submitting || !title.trim() || !projectId || !agentId"
           >
-            <Send class="h-3.5 w-3.5" />
-            <span>{{ submitting ? 'Sending…' : 'Dispatch' }}</span>
+            <Inbox v-if="executionMode === 'current_session_inbox'" class="h-3.5 w-3.5" />
+            <Send v-else class="h-3.5 w-3.5" />
+            <span>
+              {{
+                submitting
+                  ? 'Sending…'
+                  : executionMode === 'current_session_inbox'
+                    ? 'Queue'
+                    : 'Dispatch'
+              }}
+            </span>
           </button>
         </div>
       </div>
+
+      <!-- Honest CLI guidance hint -->
+      <p v-if="isCliWithoutCommand" class="px-1 text-[11px] text-slate-500">
+        CLI Agent 需在 Options 填写命令；或切换 Antigravity 新会话 / 当前会话队列
+      </p>
 
       <!-- Collapsible Secondary Options (closed by default) -->
       <div>
@@ -362,11 +486,11 @@ async function onSubmit() {
             </div>
 
             <div>
-              <label class="mb-1 block text-[11px] font-semibold text-slate-700">CLI Command (optional)</label>
+              <label class="mb-1 block text-[11px] font-semibold text-slate-700">CLI Command (for CLI Agent)</label>
               <input
                 v-model="command"
                 type="text"
-                placeholder="e.g., git status -s"
+                placeholder="e.g., npm test"
                 class="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-[11px] outline-none focus:border-sky-400"
               />
             </div>
@@ -388,7 +512,10 @@ async function onSubmit() {
               <span>Allow modifying other files</span>
             </label>
 
-            <label class="flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-slate-700">
+            <label
+              v-if="executionMode !== 'current_session_inbox'"
+              class="flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-slate-700"
+            >
               <input v-model="dispatchImmediately" type="checkbox" class="rounded border-slate-300 text-emerald-600" />
               <span>Dispatch immediately</span>
             </label>
