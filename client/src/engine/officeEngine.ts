@@ -3,9 +3,9 @@ import { CSS2DRenderer, CSS2DObject } from 'three/addons/renderers/CSS2DRenderer
 import type { Agent, MeetingSession, Project } from '@shared/types'
 import {
   AGENT_STATUS_META,
-  CONNECTION_MODE_META,
   formatElapsed,
 } from '@/utils/format'
+import { t } from '@/i18n'
 import {
   animateAgentRig,
   animatePlayerRig,
@@ -21,17 +21,18 @@ import {
   ZONE_TELEPORTS,
 } from './officeLayout'
 import {
-  createMonitorCodeTexture,
   drawMeetingScreenCanvas,
   drawPmOverviewCanvas,
   drawProjectSignCanvas,
   drawTaskBoardCanvas,
+  getPooledMonitorCodeTexture,
 } from './textures'
 import type {
   AABB,
   InteractableInfo,
   OfficeEngineCallbacks,
   OfficeWorldData,
+  PerfMode,
   ZoneId,
 } from './types'
 import { soundEngine } from './soundEngine'
@@ -79,6 +80,94 @@ interface MeetingArcVisual {
 
 const POD_ACCENTS = ['#0284c7', '#10b981', '#8b5cf6', '#f59e0b', '#ec4899', '#14b8a6', '#6366f1']
 
+function sharedGeo<T extends THREE.BufferGeometry>(g: T): T {
+  g.userData.shared = true
+  return g
+}
+
+function sharedMat<T extends THREE.Material>(m: T): T {
+  m.userData.shared = true
+  return m
+}
+
+// Pooled geometries & static materials shared across ALL 12+ Project Workstation Pods & Agents!
+const SHARED_POD_GEO = {
+  podMat: sharedGeo(new THREE.PlaneGeometry(4.4, 3.4)),
+  deskTop: sharedGeo(new THREE.BoxGeometry(2.8, 0.09, 1.15)),
+  deskLeg: sharedGeo(new THREE.BoxGeometry(0.08, 0.74, 0.08)),
+  monStand: sharedGeo(new THREE.BoxGeometry(0.08, 0.32, 0.08)),
+  monBezel: sharedGeo(new THREE.BoxGeometry(0.98, 0.58, 0.06)),
+  monScreen: sharedGeo(new THREE.PlaneGeometry(0.91, 0.51)),
+  kb: sharedGeo(new THREE.BoxGeometry(0.62, 0.03, 0.22)),
+  mouse: sharedGeo(new THREE.BoxGeometry(0.09, 0.03, 0.14)),
+  deskMug: sharedGeo(new THREE.CylinderGeometry(0.06, 0.052, 0.12, 8)),
+  notebook: sharedGeo(new THREE.BoxGeometry(0.28, 0.024, 0.36)),
+  pen: sharedGeo(new THREE.CylinderGeometry(0.01, 0.01, 0.22, 6)),
+  lampBase: sharedGeo(new THREE.CylinderGeometry(0.11, 0.13, 0.04, 8)),
+  lampStem: sharedGeo(new THREE.CylinderGeometry(0.02, 0.02, 0.42, 6)),
+  lampShade: sharedGeo(new THREE.ConeGeometry(0.14, 0.16, 8)),
+  miniPot: sharedGeo(new THREE.CylinderGeometry(0.09, 0.07, 0.14, 8)),
+  miniLeaf: sharedGeo(new THREE.DodecahedronGeometry(0.12, 0)),
+  chairSeat: sharedGeo(new THREE.BoxGeometry(0.56, 0.09, 0.54)),
+  chairBack: sharedGeo(new THREE.BoxGeometry(0.54, 0.62, 0.08)),
+  chairStem: sharedGeo(new THREE.CylinderGeometry(0.05, 0.22, 0.44, 8)),
+  signBoard: sharedGeo(new THREE.BoxGeometry(3.25, 0.72, 0.08)),
+  signPost: sharedGeo(new THREE.CylinderGeometry(0.035, 0.035, 2.95, 6)),
+  pylonBase: sharedGeo(new THREE.CylinderGeometry(0.24, 0.28, 0.14, 10)),
+  pylonShell: sharedGeo(new THREE.CylinderGeometry(0.18, 0.18, 1.65, 10)),
+  pylonFill: sharedGeo(new THREE.CylinderGeometry(0.13, 0.13, 1.5, 10)),
+  agentHitbox: sharedGeo(new THREE.CylinderGeometry(0.45, 0.45, 1.75, 8)),
+  pulseDot: sharedGeo(new THREE.SphereGeometry(0.085, 8, 8)),
+}
+
+const SHARED_POD_MAT = {
+  deskTop: sharedMat(new THREE.MeshStandardMaterial({ color: 0xf6efe4, roughness: 0.55 })),
+  leg: sharedMat(new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.45, metalness: 0.35 })),
+  bezel: sharedMat(new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.35, metalness: 0.4 })),
+  notebook: sharedMat(new THREE.MeshStandardMaterial({ color: 0xfef9c3, roughness: 0.85 })),
+  pen: sharedMat(new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.4 })),
+  miniPot: sharedMat(new THREE.MeshStandardMaterial({ color: 0xfef3c7, roughness: 0.7 })),
+  miniLeaf: sharedMat(new THREE.MeshStandardMaterial({ color: 0x10b981, roughness: 0.75 })),
+  chairSeat: sharedMat(new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.7 })),
+  pylonShell: sharedMat(
+    new THREE.MeshPhysicalMaterial({
+      color: 0xe2e8f0,
+      transparent: true,
+      opacity: 0.34,
+      roughness: 0.15,
+    })
+  ),
+  agentHitbox: sharedMat(new THREE.MeshBasicMaterial({ visible: false })),
+  pulseDot: sharedMat(new THREE.MeshBasicMaterial({ color: 0x38bdf8 })),
+}
+
+const ACCENT_POD_MATS = new Map<
+  string,
+  { carpet: THREE.MeshStandardMaterial; mug: THREE.MeshStandardMaterial; lamp: THREE.MeshStandardMaterial; chairBack: THREE.MeshStandardMaterial }
+>()
+
+function getPooledAccentMats(accentHex: string) {
+  let entry = ACCENT_POD_MATS.get(accentHex)
+  if (!entry) {
+    const matColor = new THREE.Color(accentHex).lerp(new THREE.Color(0xffffff), 0.84)
+    entry = {
+      carpet: sharedMat(new THREE.MeshStandardMaterial({ color: matColor, roughness: 0.94 })),
+      mug: sharedMat(new THREE.MeshStandardMaterial({ color: accentHex, roughness: 0.35 })),
+      lamp: sharedMat(
+        new THREE.MeshStandardMaterial({
+          color: accentHex,
+          emissive: accentHex,
+          emissiveIntensity: 0.25,
+          roughness: 0.4,
+        })
+      ),
+      chairBack: sharedMat(new THREE.MeshStandardMaterial({ color: accentHex, roughness: 0.65 })),
+    }
+    ACCENT_POD_MATS.set(accentHex, entry)
+  }
+  return entry
+}
+
 export class OfficeEngine {
   private container: HTMLElement
   private callbacks: OfficeEngineCallbacks
@@ -87,6 +176,8 @@ export class OfficeEngine {
   private labelRenderer: CSS2DRenderer
   private scene: THREE.Scene
   private camera: THREE.PerspectiveCamera
+  private sunLight: THREE.DirectionalLight
+  private perfMode: PerfMode = 'balanced'
 
   private staticOffice: StaticOfficeBuildResult
   private dynamicPodsGroup = new THREE.Group()
@@ -136,18 +227,22 @@ export class OfficeEngine {
   private readonly scratchPrevCamPos = new THREE.Vector3()
   private readonly scratchPrevCamLook = new THREE.Vector3()
 
-  // Timing & adaptive frame pacing
+  // Timing & true demand-driven 0fps idle rendering
   private lastFrameMs = performance.now()
   private lastRenderMs = 0
   private elapsedSeconds = 0
   private lastLabelRefreshMs = 0
   private labelsDirty = true
+  private needsRender = true
+  private windowFocused = true
   private isPaused = false
   private disposed = false
 
   // Bound event listeners for clean teardown
   private onResizeBound: () => void
   private onVisibilityChangeBound: () => void
+  private onWindowBlurBound: () => void
+  private onWindowFocusBound: () => void
   private onKeyDownBound: (e: KeyboardEvent) => void
   private onKeyUpBound: (e: KeyboardEvent) => void
   private onPointerDownBound: (e: PointerEvent) => void
@@ -162,9 +257,9 @@ export class OfficeEngine {
     this.container = container
     this.callbacks = callbacks
 
-    // 1. WebGLRenderer (battery-friendly powerPreference, 1.5x DPR cap, on-demand 1024px PCF shadows)
+    // 1. WebGLRenderer (battery-friendly powerPreference, 1.25x DPR cap in balanced mode, on-demand 1024px PCF shadows)
     this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'default' })
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5))
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.25))
     this.renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight)
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping
     this.renderer.toneMappingExposure = 1.06
@@ -217,6 +312,7 @@ export class OfficeEngine {
     sun.shadow.normalBias = 0.025
     sun.shadow.bias = -0.0001
     sun.shadow.camera.updateProjectionMatrix()
+    this.sunLight = sun
     this.scene.add(sun)
 
     // Gentle cool sky bounce fill from opposite window
@@ -272,9 +368,17 @@ export class OfficeEngine {
     // Create initial starter pod until backend projects arrive
     this.ensureStarterPod(true)
 
-    // 7. Wire Input, Visibility & Resize Listeners
+    // 7. Wire Input, Visibility, Focus & Resize Listeners
     this.onResizeBound = () => this.handleResize()
     this.onVisibilityChangeBound = () => this.handleVisibilityChange()
+    this.onWindowBlurBound = () => {
+      this.windowFocused = false
+      this.keys.clear()
+    }
+    this.onWindowFocusBound = () => {
+      this.windowFocused = true
+      this.requestRender()
+    }
     this.onKeyDownBound = (e) => this.handleKeyDown(e)
     this.onKeyUpBound = (e) => this.handleKeyUp(e)
     this.onPointerDownBound = (e) => this.handlePointerDown(e)
@@ -290,6 +394,8 @@ export class OfficeEngine {
 
     window.addEventListener('resize', this.onResizeBound)
     document.addEventListener('visibilitychange', this.onVisibilityChangeBound)
+    window.addEventListener('blur', this.onWindowBlurBound)
+    window.addEventListener('focus', this.onWindowFocusBound)
     window.addEventListener('keydown', this.onKeyDownBound)
     window.addEventListener('keyup', this.onKeyUpBound)
     this.renderer.domElement.addEventListener('pointerdown', this.onPointerDownBound)
@@ -329,8 +435,14 @@ export class OfficeEngine {
     // 4. Rebuild glowing Lead -> Sub-Agent collaboration arcs in Meeting Room
     this.rebuildMeetingArcs(activeMeetings)
 
-    // Trigger on-demand shadow map & CSS2D label refresh after state sync
+    // Trigger on-demand shadow map, WebGL render & CSS2D label refresh after state sync
     this.renderer.shadowMap.needsUpdate = true
+    this.labelsDirty = true
+    this.needsRender = true
+  }
+
+  private requestRender() {
+    this.needsRender = true
     this.labelsDirty = true
   }
 
@@ -346,7 +458,7 @@ export class OfficeEngine {
     this.playerYaw = spot.yaw
     this.cameraYaw = spot.yaw
     this.renderer.shadowMap.needsUpdate = true
-    this.labelsDirty = true
+    this.requestRender()
   }
 
   public teleportToProject(projectId: string) {
@@ -364,7 +476,7 @@ export class OfficeEngine {
     this.playerYaw = Math.PI
     this.cameraYaw = Math.PI
     this.renderer.shadowMap.needsUpdate = true
-    this.labelsDirty = true
+    this.requestRender()
   }
 
   public teleportToAgent(agentId: string) {
@@ -379,7 +491,26 @@ export class OfficeEngine {
     this.playerYaw = Math.PI
     this.cameraYaw = Math.PI
     this.renderer.shadowMap.needsUpdate = true
-    this.labelsDirty = true
+    this.requestRender()
+  }
+
+  public setPerfMode(mode: PerfMode) {
+    if (this.disposed) return
+    this.perfMode = mode
+    const isEco = mode === 'eco'
+    this.renderer.setPixelRatio(isEco ? 1.0 : Math.min(window.devicePixelRatio || 1, 1.25))
+    this.renderer.shadowMap.enabled = !isEco
+    this.sunLight.castShadow = !isEco
+    const targetAniso = isEco ? 1 : 2
+    this.staticOffice.taskBoardTexture.anisotropy = targetAniso
+    this.staticOffice.pmScreenTexture.anisotropy = targetAniso
+    this.staticOffice.meetingScreenTexture.anisotropy = targetAniso
+    for (const pod of this.pods.values()) {
+      pod.signTexture.anisotropy = targetAniso
+    }
+    this.renderer.shadowMap.needsUpdate = !isEco
+    this.handleResize()
+    this.requestRender()
   }
 
   public togglePointerLock() {
@@ -388,6 +519,27 @@ export class OfficeEngine {
     } else {
       this.renderer.domElement.requestPointerLock?.()
     }
+  }
+
+  /** Re-render localized 3D wall textures, agent badges & interact labels when user switches language */
+  public refreshLocale(data: OfficeWorldData) {
+    if (this.disposed) return
+    for (const item of this.staticOffice.interactables) {
+      if (item.kind === 'task_board') item.label = t('interactTaskBoard')
+      else if (item.kind === 'pm_office') item.label = t('interactPmOffice')
+      else if (item.kind === 'meeting_room') item.label = t('interactMeetingRoom')
+    }
+    if (this.starterPodInteractable) {
+      this.starterPodInteractable.label = t('interactStarterPod')
+    }
+    this.syncState(data)
+    for (const ag of this.agents.values()) {
+      this.updateAgentLabelHtml(ag)
+    }
+    if (this.nearestInteractable) {
+      this.callbacks.onNearestInteractableChange({ ...this.nearestInteractable })
+    }
+    this.labelsDirty = true
   }
 
   private ensureStarterPod(show: boolean) {
@@ -416,13 +568,14 @@ export class OfficeEngine {
     desk.receiveShadow = true
     group.add(desk)
 
-    // Elevated starter sign
+    // Elevated starter sign (lean 512×112)
     const signCanvas = document.createElement('canvas')
-    signCanvas.width = 768
-    signCanvas.height = 160
+    signCanvas.width = 512
+    signCanvas.height = 112
     drawProjectSignCanvas(signCanvas, null, '#0284c7')
     const signTex = new THREE.CanvasTexture(signCanvas)
     signTex.colorSpace = THREE.SRGBColorSpace
+    signTex.anisotropy = this.perfMode === 'eco' ? 1 : 2
     const signBoard = new THREE.Mesh(
       new THREE.PlaneGeometry(3.2, 0.72),
       new THREE.MeshBasicMaterial({ map: signTex, side: THREE.DoubleSide })
@@ -440,7 +593,7 @@ export class OfficeEngine {
     const info: InteractableInfo = {
       kind: 'starter_pod',
       id: 'starter_pod',
-      label: 'Configure Project Scan Root',
+      label: t('interactStarterPod'),
       position: { x: coord.x, y: 1.2, z: coord.z },
     }
     desk.userData.interactable = info
@@ -479,7 +632,7 @@ export class OfficeEngine {
         // Refresh signboard canvas & progress pylon
         drawProjectSignCanvas(pod.signCanvas, project, accent)
         pod.signTexture.needsUpdate = true
-        pod.interactable.label = `Inspect ${project.name}`
+        pod.interactable.label = t('interactProject', { name: project.name })
         this.updatePodProgressPylon(pod, project)
       }
     })
@@ -490,22 +643,17 @@ export class OfficeEngine {
     const group = new THREE.Group()
     group.position.set(coord.x, 0, coord.z)
 
-    // Subtle colored carpet mat defining pod footprint
-    const matColor = new THREE.Color(accentHex).lerp(new THREE.Color(0xffffff), 0.84)
-    const podMat = new THREE.Mesh(
-      new THREE.PlaneGeometry(4.4, 3.4),
-      new THREE.MeshStandardMaterial({ color: matColor, roughness: 0.94 })
-    )
+    const accentMats = getPooledAccentMats(accentHex)
+
+    // Subtle colored carpet mat defining pod footprint (pooled geometry & material)
+    const podMat = new THREE.Mesh(SHARED_POD_GEO.podMat, accentMats.carpet)
     podMat.rotation.x = -Math.PI / 2
     podMat.position.y = 0.012
     podMat.receiveShadow = true
     group.add(podMat)
 
-    // Modern oak + steel desk
-    const deskTopMat = new THREE.MeshStandardMaterial({ color: 0xf6efe4, roughness: 0.55 })
-    const legMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.45, metalness: 0.35 })
-
-    const deskTop = new THREE.Mesh(new THREE.BoxGeometry(2.8, 0.09, 1.15), deskTopMat)
+    // Modern oak + steel desk (only deskTop casts shadow; legs & small props skip shadow pass!)
+    const deskTop = new THREE.Mesh(SHARED_POD_GEO.deskTop, SHARED_POD_MAT.deskTop)
     deskTop.position.set(0, 0.76, -0.35)
     deskTop.castShadow = true
     deskTop.receiveShadow = true
@@ -518,16 +666,21 @@ export class OfficeEngine {
       [1.25, 0.12],
     ]
     for (const [lx, lz] of legPositions) {
-      const leg = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.74, 0.08), legMat)
+      const leg = new THREE.Mesh(SHARED_POD_GEO.deskLeg, SHARED_POD_MAT.leg)
       leg.position.set(lx, 0.37, lz)
-      leg.castShadow = true
       group.add(leg)
     }
 
-    // Dual curved-angle monitors with glowing live IDE code screens
-    const codeTex = createMonitorCodeTexture(accentHex, project.name)
-    const monitorMaterials: THREE.MeshStandardMaterial[] = []
-    const bezelMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.35, metalness: 0.4 })
+    // Dual curved-angle monitors sharing pooled accent IDE code texture
+    const codeTex = getPooledMonitorCodeTexture(accentHex)
+    const screenMat = new THREE.MeshStandardMaterial({
+      map: codeTex,
+      emissive: new THREE.Color(0xffffff),
+      emissiveMap: codeTex,
+      emissiveIntensity: 0.32,
+      roughness: 0.25,
+    })
+    const monitorMaterials: THREE.MeshStandardMaterial[] = [screenMat]
 
     const monitorOffsets: [number, number, number][] = [
       [-0.56, -0.66, 0.22],
@@ -538,138 +691,90 @@ export class OfficeEngine {
       monGroup.position.set(mx, 1.18, mz)
       monGroup.rotation.y = ry
 
-      const stand = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.32, 0.08), bezelMat)
+      const stand = new THREE.Mesh(SHARED_POD_GEO.monStand, SHARED_POD_MAT.bezel)
       stand.position.y = -0.22
       monGroup.add(stand)
 
-      const bezel = new THREE.Mesh(new THREE.BoxGeometry(0.98, 0.58, 0.06), bezelMat)
-      bezel.castShadow = true
+      const bezel = new THREE.Mesh(SHARED_POD_GEO.monBezel, SHARED_POD_MAT.bezel)
       monGroup.add(bezel)
 
-      const screenMat = new THREE.MeshStandardMaterial({
-        map: codeTex,
-        emissive: new THREE.Color(0xffffff),
-        emissiveMap: codeTex,
-        emissiveIntensity: 0.35,
-        roughness: 0.25,
-      })
-      monitorMaterials.push(screenMat)
-      const screen = new THREE.Mesh(new THREE.PlaneGeometry(0.91, 0.51), screenMat)
+      const screen = new THREE.Mesh(SHARED_POD_GEO.monScreen, screenMat)
       screen.position.z = 0.036
       monGroup.add(screen)
       group.add(monGroup)
     }
 
-    // Keyboard, mouse, ceramic coffee mug & open notebook on desk
-    const kb = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.03, 0.22), bezelMat)
+    // Keyboard, mouse, ceramic coffee mug & open notebook (all pooled, no shadow cast!)
+    const kb = new THREE.Mesh(SHARED_POD_GEO.kb, SHARED_POD_MAT.bezel)
     kb.position.set(0, 0.82, -0.15)
-    const mouse = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.03, 0.14), bezelMat)
+    const mouse = new THREE.Mesh(SHARED_POD_GEO.mouse, SHARED_POD_MAT.bezel)
     mouse.position.set(0.42, 0.82, -0.14)
-    const deskMug = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.06, 0.052, 0.12, 10),
-      new THREE.MeshStandardMaterial({ color: accentHex, roughness: 0.35 })
-    )
+    const deskMug = new THREE.Mesh(SHARED_POD_GEO.deskMug, accentMats.mug)
     deskMug.position.set(0.76, 0.86, -0.08)
-    const notebook = new THREE.Mesh(
-      new THREE.BoxGeometry(0.28, 0.024, 0.36),
-      new THREE.MeshStandardMaterial({ color: 0xfef9c3, roughness: 0.85 })
-    )
+    const notebook = new THREE.Mesh(SHARED_POD_GEO.notebook, SHARED_POD_MAT.notebook)
     notebook.position.set(-0.76, 0.815, -0.1)
     notebook.rotation.y = 0.18
-    const pen = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.01, 0.01, 0.22, 6),
-      new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.4 })
-    )
+    const pen = new THREE.Mesh(SHARED_POD_GEO.pen, SHARED_POD_MAT.pen)
     pen.rotation.z = Math.PI / 2
     pen.rotation.y = 0.3
     pen.position.set(-0.74, 0.836, -0.06)
     group.add(kb, mouse, deskMug, notebook, pen)
 
-    // Warm desk lamp on left side
-    const lampBase = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.13, 0.04, 10), legMat)
+    // Warm desk lamp on left side (pooled, no shadow cast)
+    const lampBase = new THREE.Mesh(SHARED_POD_GEO.lampBase, SHARED_POD_MAT.leg)
     lampBase.position.set(-1.18, 0.82, -0.58)
-    const lampStem = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 0.42, 8), legMat)
+    const lampStem = new THREE.Mesh(SHARED_POD_GEO.lampStem, SHARED_POD_MAT.leg)
     lampStem.position.set(-1.18, 1.03, -0.58)
-    const lampShade = new THREE.Mesh(
-      new THREE.ConeGeometry(0.14, 0.16, 10),
-      new THREE.MeshStandardMaterial({
-        color: accentHex,
-        emissive: accentHex,
-        emissiveIntensity: 0.25,
-        roughness: 0.4,
-      })
-    )
+    const lampShade = new THREE.Mesh(SHARED_POD_GEO.lampShade, accentMats.lamp)
     lampShade.position.set(-1.12, 1.24, -0.54)
     lampShade.rotation.z = -0.35
     group.add(lampBase, lampStem, lampShade)
 
-    // Mini desk succulent on right side
-    const miniPot = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.09, 0.07, 0.14, 8),
-      new THREE.MeshStandardMaterial({ color: 0xfef3c7, roughness: 0.7 })
-    )
+    // Mini desk succulent on right side (pooled, no shadow cast)
+    const miniPot = new THREE.Mesh(SHARED_POD_GEO.miniPot, SHARED_POD_MAT.miniPot)
     miniPot.position.set(1.18, 0.87, -0.45)
-    const miniLeaf = new THREE.Mesh(
-      new THREE.DodecahedronGeometry(0.12, 0),
-      new THREE.MeshStandardMaterial({ color: 0x10b981, roughness: 0.75 })
-    )
+    const miniLeaf = new THREE.Mesh(SHARED_POD_GEO.miniLeaf, SHARED_POD_MAT.miniLeaf)
     miniLeaf.position.set(1.18, 1.02, -0.45)
     group.add(miniPot, miniLeaf)
 
-    // Ergonomic desk chair (positioned facing monitors)
-    const chairSeat = new THREE.Mesh(
-      new THREE.BoxGeometry(0.56, 0.09, 0.54),
-      new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.7 })
-    )
+    // Ergonomic desk chair (pooled geometry & materials; only chairBack casts shadow)
+    const chairSeat = new THREE.Mesh(SHARED_POD_GEO.chairSeat, SHARED_POD_MAT.chairSeat)
     chairSeat.position.set(0, 0.46, 0.58)
-    chairSeat.castShadow = true
-    const chairBack = new THREE.Mesh(
-      new THREE.BoxGeometry(0.54, 0.62, 0.08),
-      new THREE.MeshStandardMaterial({ color: accentHex, roughness: 0.65 })
-    )
+    const chairBack = new THREE.Mesh(SHARED_POD_GEO.chairBack, accentMats.chairBack)
     chairBack.position.set(0, 0.82, 0.84)
     chairBack.castShadow = true
-    const chairStem = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.22, 0.44, 8), legMat)
+    const chairStem = new THREE.Mesh(SHARED_POD_GEO.chairStem, SHARED_POD_MAT.leg)
     chairStem.position.set(0, 0.22, 0.58)
     group.add(chairSeat, chairBack, chairStem)
 
-    // Elevated Project Name Signboard supported by slender posts
+    // Elevated Project Name Signboard (lean 512×112 texture, pooled frame geometry, no shadow cast)
     const signCanvas = document.createElement('canvas')
-    signCanvas.width = 768
-    signCanvas.height = 160
+    signCanvas.width = 512
+    signCanvas.height = 112
     drawProjectSignCanvas(signCanvas, project, accentHex)
     const signTexture = new THREE.CanvasTexture(signCanvas)
     signTexture.colorSpace = THREE.SRGBColorSpace
-    signTexture.anisotropy = 4
+    signTexture.anisotropy = this.perfMode === 'eco' ? 1 : 2
 
     const signBoard = new THREE.Mesh(
-      new THREE.BoxGeometry(3.25, 0.72, 0.08),
+      SHARED_POD_GEO.signBoard,
       new THREE.MeshStandardMaterial({ map: signTexture, roughness: 0.4 })
     )
     signBoard.position.set(0, 3.22, -0.82)
-    signBoard.castShadow = true
     group.add(signBoard)
 
-    const postL = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.035, 2.95, 8), legMat)
+    const postL = new THREE.Mesh(SHARED_POD_GEO.signPost, SHARED_POD_MAT.leg)
     postL.position.set(-1.32, 1.48, -0.82)
-    const postR = postL.clone()
-    postR.position.x = 1.32
+    const postR = new THREE.Mesh(SHARED_POD_GEO.signPost, SHARED_POD_MAT.leg)
+    postR.position.set(1.32, 1.48, -0.82)
     group.add(postL, postR)
 
-    // Project Progress Bar Pylon (translucent glass column + live inner fill bar)
-    const pylonBase = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.28, 0.14, 12), legMat)
+    // Project Progress Bar Pylon (pooled geometries, no shadow cast)
+    const pylonBase = new THREE.Mesh(SHARED_POD_GEO.pylonBase, SHARED_POD_MAT.leg)
     pylonBase.position.set(1.78, 0.07, -0.45)
     group.add(pylonBase)
 
-    const pylonShell = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.18, 0.18, 1.65, 14),
-      new THREE.MeshPhysicalMaterial({
-        color: 0xe2e8f0,
-        transparent: true,
-        opacity: 0.34,
-        roughness: 0.15,
-      })
-    )
+    const pylonShell = new THREE.Mesh(SHARED_POD_GEO.pylonShell, SHARED_POD_MAT.pylonShell)
     pylonShell.position.set(1.78, 0.96, -0.45)
     group.add(pylonShell)
 
@@ -679,14 +784,14 @@ export class OfficeEngine {
       emissiveIntensity: 0.4,
       roughness: 0.3,
     })
-    const pylonFillMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.13, 1.5, 12), pylonFillMat)
+    const pylonFillMesh = new THREE.Mesh(SHARED_POD_GEO.pylonFill, pylonFillMat)
     pylonFillMesh.position.set(1.78, 0.9, -0.45)
     group.add(pylonFillMesh)
 
     const interactable: InteractableInfo = {
       kind: 'project',
       id: project.id,
-      label: `Inspect ${project.name}`,
+      label: t('interactProject', { name: project.name }),
       position: { x: coord.x, y: 1.2, z: coord.z },
     }
     deskTop.userData.interactable = interactable
@@ -770,7 +875,7 @@ export class OfficeEngine {
         this.dynamicAgentsGroup.add(entity.rig.root)
       } else {
         entity.data = agent
-        entity.interactable.label = `Inspect Agent: ${agent.name}`
+        entity.interactable.label = t('interactAgent', { name: agent.name })
       }
 
       // Compute target world location & seated state
@@ -840,16 +945,13 @@ export class OfficeEngine {
       contactShadowTex: this.staticOffice.contactShadowTex,
     })
 
-    // Invisible clean cylinder hitbox for accurate single-click picking
-    const pickHitbox = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.45, 0.45, 1.75, 10),
-      new THREE.MeshBasicMaterial({ visible: false })
-    )
+    // Invisible clean cylinder hitbox for accurate single-click picking (pooled!)
+    const pickHitbox = new THREE.Mesh(SHARED_POD_GEO.agentHitbox, SHARED_POD_MAT.agentHitbox)
     pickHitbox.position.y = 0.88
     const interactable: InteractableInfo = {
       kind: 'agent',
       id: agent.id,
-      label: `Inspect Agent: ${agent.name}`,
+      label: t('interactAgent', { name: agent.name }),
       position: { x: 0, y: 1.4, z: 0 },
     }
     pickHitbox.userData.interactable = interactable
@@ -894,11 +996,11 @@ export class OfficeEngine {
     }
     inner.addEventListener('mouseenter', () => {
       entity.isHovered = true
-      this.labelsDirty = true
+      this.requestRender()
     })
     inner.addEventListener('mouseleave', () => {
       entity.isHovered = false
-      this.labelsDirty = true
+      this.requestRender()
     })
     this.updateAgentLabelHtml(entity)
     return entity
@@ -907,7 +1009,6 @@ export class OfficeEngine {
   private updateAgentLabelHtml(entity: AgentEntity) {
     const a = entity.data
     const st = AGENT_STATUS_META[a.status] ?? AGENT_STATUS_META.waiting
-    const conn = CONNECTION_MODE_META[a.connectionMode] ?? CONNECTION_MODE_META.simulated
 
     if (entity.lodMode === 'hidden') {
       entity.labelObject.visible = false
@@ -916,12 +1017,26 @@ export class OfficeEngine {
 
     entity.labelObject.visible = true
 
-    if (entity.lodMode === 'compact') {
+    const connDotColor =
+      a.connectionMode === 'connected_real'
+        ? 'bg-emerald-500'
+        : a.connectionMode === 'spawned_real'
+          ? 'bg-sky-500'
+          : 'bg-slate-400'
+
+    const isExpanded =
+      entity.isHovered ||
+      a.status === 'working' ||
+      a.status === 'error' ||
+      (entity.lodMode === 'full' && Boolean(a.currentTaskTitle))
+
+    if (!isExpanded) {
+      // Visual-first ultra-minimal resting pill: status dot + short name only!
       entity.labelEl.className =
-        'agent-billboard rounded-full border border-white/80 bg-white/85 px-2 py-0.5 text-[10px] shadow-sm backdrop-blur-sm'
+        'agent-billboard rounded-full border border-white/80 bg-white/86 px-2.5 py-0.5 text-[10px] shadow-xs backdrop-blur-sm'
       entity.labelEl.style.minWidth = '0'
-      entity.labelEl.style.maxWidth = '132px'
-      entity.labelEl.style.opacity = '0.85'
+      entity.labelEl.style.maxWidth = '136px'
+      entity.labelEl.style.opacity = entity.lodMode === 'compact' ? '0.82' : '0.96'
       entity.labelEl.innerHTML = `
         <div class="flex items-center gap-1.5">
           <span class="h-1.5 w-1.5 shrink-0 rounded-full ${st.dot}"></span>
@@ -931,42 +1046,40 @@ export class OfficeEngine {
       return
     }
 
-    // Full detailed card (within 8.5m or hovered)
+    // Expanded pill only on hover / working / error: clean 1-line active task + tiny connection dot
     entity.labelEl.className =
-      'agent-billboard rounded-xl border border-white/80 bg-white/92 px-2.5 py-1.5 text-[11px] shadow-md backdrop-blur-md'
-    entity.labelEl.style.minWidth = '136px'
-    entity.labelEl.style.maxWidth = '210px'
+      'agent-billboard rounded-xl border border-white/85 bg-white/94 px-2.5 py-1.5 text-[10px] shadow-md backdrop-blur-md'
+    entity.labelEl.style.minWidth = '112px'
+    entity.labelEl.style.maxWidth = '188px'
     entity.labelEl.style.opacity = '1'
-    const elapsed = a.taskStartedAt && (a.status === 'working' || a.status === 'thinking')
-      ? formatElapsed(a.taskStartedAt)
-      : ''
+    const elapsed =
+      a.taskStartedAt && (a.status === 'working' || a.status === 'thinking')
+        ? formatElapsed(a.taskStartedAt)
+        : ''
     const taskLine = a.currentTaskTitle
-      ? `<div class="mt-0.5 truncate text-[10px] font-medium text-slate-600">${escapeHtml(a.currentTaskTitle)}</div>`
+      ? `<div class="mt-0.5 truncate text-[10px] font-medium text-slate-500">${escapeHtml(a.currentTaskTitle)}</div>`
       : ''
 
     entity.labelEl.innerHTML = `
       <div class="flex items-center justify-between gap-1.5">
-        <span class="truncate font-bold text-slate-900">${escapeHtml(a.name)}</span>
-        <span class="inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.2 text-[9px] font-semibold ${st.bg} ${st.color}">
-          <span class="h-1.5 w-1.5 rounded-full ${st.dot}"></span>
-          ${st.label}
-        </span>
+        <div class="flex min-w-0 items-center gap-1.5">
+          <span class="h-1.5 w-1.5 shrink-0 rounded-full ${st.dot}"></span>
+          <span class="truncate font-bold text-slate-900">${escapeHtml(a.name)}</span>
+        </div>
+        <div class="flex shrink-0 items-center gap-1">
+          ${elapsed ? `<span class="font-mono text-[9px] font-semibold text-emerald-700">${elapsed}</span>` : ''}
+          <span class="h-2 w-2 rounded-full ring-1 ring-white ${connDotColor}"></span>
+        </div>
       </div>
       ${taskLine}
-      <div class="mt-1 flex items-center justify-between gap-1.5 text-[9px]">
-        <span class="rounded px-1.5 py-0.2 font-semibold ${conn.badgeClass}">${conn.shortLabel}</span>
-        ${elapsed ? `<span class="font-mono font-semibold text-slate-500">${elapsed}</span>` : `<span class="text-slate-400">${escapeHtml(a.role)}</span>`}
-      </div>
     `
   }
 
   private rebuildMeetingArcs(activeMeetings: MeetingSession[]) {
-    // Clear existing arcs
+    // Clear existing arcs (only dispose non-shared geometries/materials!)
     for (const arc of this.meetingArcs) {
       arc.line.geometry.dispose()
       ;(arc.line.material as THREE.Material).dispose()
-      arc.pulseDot.geometry.dispose()
-      ;(arc.pulseDot.material as THREE.Material).dispose()
       this.meetingArcsGroup.remove(arc.line, arc.pulseDot)
     }
     this.meetingArcs = []
@@ -993,10 +1106,7 @@ export class OfficeEngine {
       const mat = new THREE.LineBasicMaterial({ color: 0x0ea5e9, transparent: true, opacity: 0.85 })
       const line = new THREE.Line(geo, mat)
 
-      const pulseDot = new THREE.Mesh(
-        new THREE.SphereGeometry(0.085, 10, 10),
-        new THREE.MeshBasicMaterial({ color: 0x38bdf8 })
-      )
+      const pulseDot = new THREE.Mesh(SHARED_POD_GEO.pulseDot, SHARED_POD_MAT.pulseDot)
       this.meetingArcsGroup.add(line, pulseDot)
       this.meetingArcs.push({ line, pulseDot, curve })
     }
@@ -1078,26 +1188,14 @@ export class OfficeEngine {
       this.isPaused = false
       this.lastFrameMs = performance.now()
       this.lastRenderMs = 0
-      this.labelsDirty = true
-      this.renderer.shadowMap.needsUpdate = true
+      this.requestRender()
+      this.renderer.shadowMap.needsUpdate = this.renderer.shadowMap.enabled
       this.renderer.setAnimationLoop(() => this.tick())
     }
   }
 
-  private hasActiveMotion(): boolean {
-    if (
-      this.keys.size > 0 ||
-      !this.isGrounded ||
-      this.clickMoveTarget !== null ||
-      this.isPointerDragging ||
-      this.isPointerLocked ||
-      this.meetingArcs.length > 0
-    ) {
-      return true
-    }
-    if (this.currentCamPos.distanceToSquared(this.scratchDesiredPos) > 0.0009) {
-      return true
-    }
+  private hasActiveAgents(): boolean {
+    if (this.meetingArcs.length > 0) return true
     for (const ag of this.agents.values()) {
       if (
         ag.data.status === 'working' ||
@@ -1112,17 +1210,47 @@ export class OfficeEngine {
     return false
   }
 
+  private hasActiveMotion(): boolean {
+    if (
+      this.keys.size > 0 ||
+      !this.isGrounded ||
+      this.clickMoveTarget !== null ||
+      this.isPointerDragging ||
+      this.isPointerLocked
+    ) {
+      return true
+    }
+    if (this.currentCamPos.distanceToSquared(this.scratchDesiredPos) > 0.002) {
+      return true
+    }
+    return this.hasActiveAgents()
+  }
+
   private tick() {
     if (this.disposed || this.isPaused) return
     const now = performance.now()
 
-    // Adaptive frame pacing: cap at 60fps when active (avoids 120Hz burn), ~20fps when idle!
     const active = this.hasActiveMotion()
-    const minIntervalMs = active ? 1000 / 60 : 1000 / 20
-    if (this.lastRenderMs !== 0 && now - this.lastRenderMs < minIntervalMs) {
+
+    // True demand-driven 0fps idle rendering:
+    // When completely idle (or window unfocused with no working agents), skip WebGL draw completely (0% GPU!)
+    if (!active && !this.needsRender) {
+      this.lastFrameMs = now
+      return
+    }
+    if (!this.windowFocused && !this.hasActiveAgents() && !this.needsRender) {
+      this.lastFrameMs = now
+      return
+    }
+
+    // Active frame cap: 60fps in Balanced (no 120Hz burn), 30fps in Eco
+    const targetFps = this.perfMode === 'eco' ? 30 : 60
+    const minIntervalMs = 1000 / targetFps
+    if (active && !this.needsRender && this.lastRenderMs !== 0 && now - this.lastRenderMs < minIntervalMs) {
       return
     }
     this.lastRenderMs = now
+    this.needsRender = false
 
     const dt = Math.min((now - this.lastFrameMs) / 1000, 0.05)
     this.lastFrameMs = now
@@ -1134,7 +1262,7 @@ export class OfficeEngine {
     this.updateEnvironment(dt)
     this.updateNearestInteractable()
 
-    if (playerMoved || agentsChanged.shadowsDirty) {
+    if (this.renderer.shadowMap.enabled && (playerMoved || agentsChanged.shadowsDirty)) {
       this.renderer.shadowMap.needsUpdate = true
     }
 
@@ -1142,7 +1270,7 @@ export class OfficeEngine {
     if (now - this.lastLabelRefreshMs > 1000) {
       this.lastLabelRefreshMs = now
       for (const ag of this.agents.values()) {
-        if ((ag.data.status === 'working' || ag.data.status === 'thinking') && ag.lodMode === 'full') {
+        if ((ag.data.status === 'working' || ag.data.status === 'thinking') && ag.lodMode !== 'hidden') {
           this.updateAgentLabelHtml(ag)
           this.labelsDirty = true
         }
@@ -1400,6 +1528,7 @@ export class OfficeEngine {
     soundEngine.unlock()
 
     this.keys.add(e.code)
+    this.requestRender()
 
     if (e.code === 'Space' && this.isGrounded) {
       e.preventDefault()
@@ -1443,6 +1572,7 @@ export class OfficeEngine {
     if (this.isPointerLocked) {
       this.cameraYaw -= e.movementX * 0.0032
       this.cameraPitch = Math.max(0.18, Math.min(1.18, this.cameraPitch + e.movementY * 0.0028))
+      this.requestRender()
       return
     }
     if (!this.isPointerDragging) return
@@ -1454,6 +1584,7 @@ export class OfficeEngine {
     if (this.pointerMovedDist > 4) {
       this.cameraYaw -= dx * 0.0055
       this.cameraPitch = Math.max(0.18, Math.min(1.18, this.cameraPitch + dy * 0.0045))
+      this.requestRender()
     }
   }
 
@@ -1503,6 +1634,7 @@ export class OfficeEngine {
   private handleWheel(e: WheelEvent) {
     e.preventDefault()
     this.cameraDistance = Math.max(4.8, Math.min(22, this.cameraDistance + e.deltaY * 0.008))
+    this.requestRender()
   }
 
   private handleResize() {
@@ -1513,7 +1645,7 @@ export class OfficeEngine {
     this.camera.updateProjectionMatrix()
     this.renderer.setSize(w, h)
     this.labelRenderer.setSize(w, h)
-    this.labelsDirty = true
+    this.requestRender()
   }
 
   private disposeObjectTree(root: THREE.Object3D, disposeGeometries = true) {
@@ -1522,14 +1654,19 @@ export class OfficeEngine {
         obj.element?.remove()
       }
       if (obj instanceof THREE.Mesh) {
-        if (disposeGeometries && obj.geometry) obj.geometry.dispose()
+        if (disposeGeometries && obj.geometry && !obj.geometry.userData?.shared) {
+          obj.geometry.dispose()
+        }
         if (obj.material) {
           const mats = Array.isArray(obj.material) ? obj.material : [obj.material]
           for (const m of mats) {
+            if (m.userData?.shared) continue
             const mapTex = 'map' in m && m.map instanceof THREE.Texture ? m.map : null
             const emissiveTex = 'emissiveMap' in m && m.emissiveMap instanceof THREE.Texture ? m.emissiveMap : null
-            if (mapTex) mapTex.dispose()
-            if (emissiveTex && emissiveTex !== mapTex) emissiveTex.dispose()
+            if (mapTex && !mapTex.userData?.shared) mapTex.dispose()
+            if (emissiveTex && emissiveTex !== mapTex && !emissiveTex.userData?.shared) {
+              emissiveTex.dispose()
+            }
             m.dispose()
           }
         }
@@ -1544,6 +1681,8 @@ export class OfficeEngine {
 
     window.removeEventListener('resize', this.onResizeBound)
     document.removeEventListener('visibilitychange', this.onVisibilityChangeBound)
+    window.removeEventListener('blur', this.onWindowBlurBound)
+    window.removeEventListener('focus', this.onWindowFocusBound)
     window.removeEventListener('keydown', this.onKeyDownBound)
     window.removeEventListener('keyup', this.onKeyUpBound)
     this.renderer.domElement.removeEventListener('pointerdown', this.onPointerDownBound)

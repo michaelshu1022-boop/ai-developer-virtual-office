@@ -15,7 +15,12 @@ import {
 import type { DispatchMode, TaskPriority } from '@shared/types'
 import DraggablePanel from './DraggablePanel.vue'
 import { useOfficeStore } from '@/stores/officeStore'
-import { CONNECTION_MODE_META } from '@/utils/format'
+import {
+  getConnectionModeShort,
+  getModelOptions,
+  type ModelOptionValue,
+} from '@/utils/format'
+import { useI18n } from '@/i18n'
 
 const props = defineProps<{
   panelId: string
@@ -25,6 +30,7 @@ const props = defineProps<{
 }>()
 
 const store = useOfficeStore()
+const { t } = useI18n()
 
 const projectId = ref(props.presetProjectId || store.projects[0]?.id || '')
 const agentId = ref(props.presetAgentId || '')
@@ -32,6 +38,27 @@ const title = ref('')
 const description = ref('')
 const executionMode = ref<'antigravity_session' | 'current_session_inbox'>('current_session_inbox')
 const userPickedMode = ref(false)
+const modelOptions = computed(() => getModelOptions(store.availableModels))
+const selectedModel = ref<ModelOptionValue>(
+  (() => {
+    try {
+      const saved = localStorage.getItem('office_selected_model')
+      if (saved === 'auto' || saved === 'pro' || saved === 'flash' || saved === 'flash_lite') {
+        return saved
+      }
+    } catch {
+      // ignore
+    }
+    return 'auto'
+  })()
+)
+watch(selectedModel, (val) => {
+  try {
+    localStorage.setItem('office_selected_model', val)
+  } catch {
+    // ignore
+  }
+})
 const showOptions = ref(false)
 const priority = ref<TaskPriority>('medium')
 const requirements = ref('')
@@ -164,7 +191,9 @@ watch(
 watch(
   projectAgents,
   (list) => {
-    if (!list.some((a) => a.id === agentId.value)) {
+    const current = list.find((a) => a.id === agentId.value)
+    const agy = list.find((a) => a.connectionMode === 'connected_real')
+    if (!current || (!userPickedMode.value && !props.presetAgentId && agy && current.connectionMode !== 'connected_real')) {
       agentId.value = pickPreferredAgentId(list, props.presetAgentId)
     }
     syncDefaultMode()
@@ -202,7 +231,7 @@ async function onSpawnProjectAgent() {
     })
     agentId.value = created.id
   } catch (err) {
-    store.pushLocalToast('error', 'Spawn Agent Failed', err instanceof Error ? err.message : 'Error')
+    store.pushLocalToast('error', t('addAgent'), err instanceof Error ? err.message : 'Error')
   } finally {
     spawningAgent.value = false
   }
@@ -218,16 +247,14 @@ function onPromptKeydown(e: KeyboardEvent) {
 async function onSubmit() {
   if (!title.value.trim() || !projectId.value || !agentId.value) return
   if (!projectAgents.value.some((a) => a.id === agentId.value)) {
-    store.pushLocalToast('error', 'Invalid Agent', 'Selected agent does not belong to this project.')
+    store.pushLocalToast('error', t('invalidAgentTitle'), t('invalidAgentMsg'))
     return
   }
 
-  // Determine honest effective dispatchMode
   let effectiveMode: DispatchMode = executionMode.value
   if (command.value.trim() && selectedAgent.value?.adapterType === 'cli' && executionMode.value !== 'current_session_inbox') {
     effectiveMode = 'cli'
   } else if (executionMode.value === 'antigravity_session' && selectedAgent.value?.connectionMode !== 'connected_real') {
-    // If user didn't pick a connected Antigravity agent and has no CLI cmd, route safely to inbox
     effectiveMode = command.value.trim() ? 'cli' : 'current_session_inbox'
   }
 
@@ -251,6 +278,7 @@ async function onSubmit() {
       requirements: requirements.value.trim(),
       allowModifyOtherFiles: allowModifyOtherFiles.value,
       command: command.value.trim() || null,
+      model: selectedModel.value,
       dispatchMode: effectiveMode,
       dispatchImmediately: effectiveMode === 'current_session_inbox' ? false : dispatchImmediately.value,
       subTasks: validSubs.length > 0 ? validSubs : undefined,
@@ -261,33 +289,32 @@ async function onSubmit() {
     localStorage.removeItem(draftKey(projectId.value))
 
     if (effectiveMode === 'current_session_inbox') {
-      store.pushLocalToast(
-        'info',
-        'Queued for Current Session',
-        created.title || savedTitle,
-        { actionLabel: 'Open Task Board', actionPanel: 'taskCenter' }
-      )
+      store.pushLocalToast('info', t('toastQueuedTitle'), created.title || savedTitle, {
+        actionLabel: t('aiChatOpenBtn'),
+        actionPanel: 'aiChat',
+        actionTargetId: created.id,
+      })
+      if (created.id) store.openPanel('aiChat', { targetId: created.id })
     } else if (effectiveMode === 'antigravity_session') {
-      store.pushLocalToast(
-        'success',
-        'Antigravity Session Launched',
-        created.title || savedTitle,
-        { actionLabel: 'Open Task Board', actionPanel: 'taskCenter' }
-      )
-      if (created.agentId) store.openPanel('agent', { targetId: created.agentId })
+      store.pushLocalToast('success', t('toastAgyLaunchedTitle'), created.title || savedTitle, {
+        actionLabel: t('aiChatOpenBtn'),
+        actionPanel: 'aiChat',
+        actionTargetId: created.id,
+      })
+      if (created.id) store.openPanel('aiChat', { targetId: created.id })
     } else {
       store.pushLocalToast(
         'success',
-        dispatchImmediately.value ? 'Task Dispatched' : 'Task Created',
+        dispatchImmediately.value ? t('toastDispatchedTitle') : t('toastCreatedTitle'),
         created.title || savedTitle,
-        { actionLabel: 'Open Task Board', actionPanel: 'taskCenter' }
+        { actionLabel: t('aiChatOpenBtn'), actionPanel: 'aiChat', actionTargetId: created.id }
       )
       if (created.agentId) store.openPanel('agent', { targetId: created.agentId })
     }
 
     store.closePanel(props.panelId)
   } catch (err) {
-    store.pushLocalToast('error', 'Task Dispatch Failed', err instanceof Error ? err.message : 'Error')
+    store.pushLocalToast('error', t('btnDispatch'), err instanceof Error ? err.message : 'Error')
   } finally {
     submitting.value = false
   }
@@ -296,8 +323,7 @@ async function onSubmit() {
 
 <template>
   <DraggablePanel
-    title="Dispatch Task"
-    :subtitle="selectedProject ? `Scoped to ${selectedProject.name}` : 'Select a project to assign its agent'"
+    :title="t('dispatchTaskTitle')"
     :width="520"
     :initial-x="220"
     :initial-y="82"
@@ -316,20 +342,20 @@ async function onSubmit() {
         @click="store.openPanel('taskCenter')"
       >
         <Kanban class="h-3 w-3 text-sky-600" />
-        <span>Task Board</span>
+        <span>{{ t('btnTaskBoard') }}</span>
       </button>
     </template>
 
     <form class="space-y-3 text-xs" @submit.prevent="onSubmit">
       <!-- Project selector pill -->
       <div class="flex items-center gap-2">
-        <label class="shrink-0 font-semibold text-slate-600">Project</label>
+        <label class="shrink-0 font-semibold text-slate-600">{{ t('labelProject') }}</label>
         <select
           v-model="projectId"
           required
           class="flex-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 outline-none focus:border-sky-400"
         >
-          <option value="" disabled>Select project…</option>
+          <option value="" disabled>{{ t('selectProjectPlaceholder') }}</option>
           <option v-for="p in store.projects" :key="p.id" :value="p.id">
             {{ p.name }}
           </option>
@@ -349,15 +375,11 @@ async function onSubmit() {
                 : 'text-slate-400'
           "
           :disabled="!hasConnectedAntigravityAgent"
-          :title="
-            hasConnectedAntigravityAgent
-              ? 'Launch a real parallel Antigravity conversation in this project'
-              : 'No connected Antigravity agent in this project — use 当前会话队列 or enter a CLI command in Options'
-          "
+          :title="hasConnectedAntigravityAgent ? t('modeAgyTooltip') : t('modeAgyDisabledTip')"
           @click="selectMode('antigravity_session')"
         >
           <Sparkles class="h-3.5 w-3.5" />
-          <span>Antigravity 新会话</span>
+          <span>{{ t('modeAgyNewSession') }}</span>
         </button>
 
         <button
@@ -368,11 +390,11 @@ async function onSubmit() {
               ? 'bg-white text-indigo-700 shadow-xs'
               : 'text-slate-600 hover:text-slate-900'
           "
-          title="Queue task as Pending on Task Board for your active Antigravity chat to claim & execute"
+          :title="t('modeCurrentInboxTip')"
           @click="selectMode('current_session_inbox')"
         >
           <Inbox class="h-3.5 w-3.5" />
-          <span>当前会话队列</span>
+          <span>{{ t('modeCurrentInbox') }}</span>
         </button>
       </div>
 
@@ -383,7 +405,7 @@ async function onSubmit() {
             v-model="title"
             type="text"
             required
-            placeholder="Task Title (saved on Task Board)…"
+            :placeholder="t('agentTitlePlaceholder')"
             class="w-full bg-transparent text-xs font-semibold text-slate-900 placeholder:font-normal placeholder:text-slate-400 outline-none"
           />
         </div>
@@ -392,7 +414,7 @@ async function onSubmit() {
           <textarea
             v-model="description"
             rows="3"
-            placeholder="Describe what you want done… (⌘/Ctrl + Enter to submit)"
+            :placeholder="t('promptMainPlaceholder')"
             class="w-full resize-none bg-transparent text-xs leading-relaxed text-slate-700 placeholder:text-slate-400 outline-none"
             @keydown="onPromptKeydown"
           />
@@ -405,23 +427,31 @@ async function onSubmit() {
             <select
               v-model="agentId"
               class="min-w-0 flex-1 truncate rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-800 outline-none focus:border-sky-400"
-              title="Only agents assigned to this project are selectable"
             >
               <option v-for="a in projectAgents" :key="a.id" :value="a.id">
-                {{ a.name }} · {{ CONNECTION_MODE_META[a.connectionMode].shortLabel }}
+                {{ a.name }} · {{ getConnectionModeShort(a.connectionMode) }}
+              </option>
+            </select>
+            <select
+              v-model="selectedModel"
+              class="shrink-0 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 outline-none focus:border-sky-400"
+              :title="t('modelSelectTip')"
+            >
+              <option v-for="opt in modelOptions" :key="opt.value" :value="opt.value">
+                {{ opt.label }}
               </option>
             </select>
           </div>
 
           <div v-else class="flex flex-1 items-center justify-between gap-2 rounded-lg bg-amber-50 px-2 py-1 text-[11px] text-amber-800">
-            <span>No agent in this project yet.</span>
+            <span>{{ t('noAgentInProject') }}</span>
             <button
               type="button"
               class="shrink-0 rounded-md bg-amber-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
               :disabled="spawningAgent"
               @click="onSpawnProjectAgent"
             >
-              {{ spawningAgent ? 'Adding…' : '+ Add Agent' }}
+              {{ spawningAgent ? t('adding') : t('addAgent') }}
             </button>
           </div>
 
@@ -440,10 +470,10 @@ async function onSubmit() {
             <span>
               {{
                 submitting
-                  ? 'Sending…'
+                  ? t('btnSending')
                   : executionMode === 'current_session_inbox'
-                    ? 'Queue'
-                    : 'Dispatch'
+                    ? t('btnQueue')
+                    : t('btnDispatch')
               }}
             </span>
           </button>
@@ -452,7 +482,7 @@ async function onSubmit() {
 
       <!-- Honest CLI guidance hint -->
       <p v-if="isCliWithoutCommand" class="px-1 text-[11px] text-slate-500">
-        CLI Agent 需在 Options 填写命令；或切换 Antigravity 新会话 / 当前会话队列
+        {{ t('cliHint') }}
       </p>
 
       <!-- Collapsible Secondary Options (closed by default) -->
@@ -464,7 +494,7 @@ async function onSubmit() {
         >
           <ChevronDown v-if="showOptions" class="h-3.5 w-3.5" />
           <ChevronRight v-else class="h-3.5 w-3.5" />
-          <span>Options</span>
+          <span>{{ t('options') }}</span>
         </button>
 
         <div
@@ -473,35 +503,35 @@ async function onSubmit() {
         >
           <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
             <div>
-              <label class="mb-1 block text-[11px] font-semibold text-slate-700">Priority</label>
+              <label class="mb-1 block text-[11px] font-semibold text-slate-700">{{ t('labelPriority') }}</label>
               <select
                 v-model="priority"
                 class="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs outline-none focus:border-sky-400"
               >
-                <option value="low">Low</option>
-                <option value="medium">Medium</option>
-                <option value="high">High</option>
-                <option value="urgent">Urgent</option>
+                <option value="low">{{ t('priorityLow') }}</option>
+                <option value="medium">{{ t('priorityMedium') }}</option>
+                <option value="high">{{ t('priorityHigh') }}</option>
+                <option value="urgent">{{ t('priorityUrgent') }}</option>
               </select>
             </div>
 
             <div>
-              <label class="mb-1 block text-[11px] font-semibold text-slate-700">CLI Command (for CLI Agent)</label>
+              <label class="mb-1 block text-[11px] font-semibold text-slate-700">{{ t('labelCliCommand') }}</label>
               <input
                 v-model="command"
                 type="text"
-                placeholder="e.g., npm test"
+                :placeholder="t('cmdShortPlaceholder')"
                 class="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-[11px] outline-none focus:border-sky-400"
               />
             </div>
           </div>
 
           <div>
-            <label class="mb-1 block text-[11px] font-semibold text-slate-700">Requirements & Guardrails</label>
+            <label class="mb-1 block text-[11px] font-semibold text-slate-700">{{ t('labelRequirements') }}</label>
             <textarea
               v-model="requirements"
               rows="2"
-              placeholder="Acceptance criteria, file boundaries, test commands…"
+              :placeholder="t('reqTextareaPlaceholder')"
               class="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-sky-400"
             />
           </div>
@@ -509,7 +539,7 @@ async function onSubmit() {
           <div class="flex flex-wrap items-center gap-4">
             <label class="flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-slate-700">
               <input v-model="allowModifyOtherFiles" type="checkbox" class="rounded border-slate-300 text-sky-600" />
-              <span>Allow modifying other files</span>
+              <span>{{ t('allowModifyOtherFiles') }}</span>
             </label>
 
             <label
@@ -517,7 +547,7 @@ async function onSubmit() {
               class="flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-slate-700"
             >
               <input v-model="dispatchImmediately" type="checkbox" class="rounded border-slate-300 text-emerald-600" />
-              <span>Dispatch immediately</span>
+              <span>{{ t('dispatchImmediately') }}</span>
             </label>
           </div>
 
@@ -526,7 +556,7 @@ async function onSubmit() {
             <div class="flex items-center justify-between">
               <div class="flex items-center gap-1.5 text-[11px] font-semibold text-slate-700">
                 <Users class="h-3.5 w-3.5 text-sky-600" />
-                <span>Sub-Agent Collaboration (Project Agents Only)</span>
+                <span>{{ t('subAgentCollab') }}</span>
               </div>
               <button
                 type="button"
@@ -535,7 +565,7 @@ async function onSubmit() {
                 @click="addSubTask"
               >
                 <Plus class="h-3 w-3" />
-                <span>Add</span>
+                <span>{{ t('add') }}</span>
               </button>
             </div>
 
@@ -544,7 +574,7 @@ async function onSubmit() {
                 <input
                   v-model="st.title"
                   type="text"
-                  placeholder="Sub-task title"
+                  :placeholder="t('subTaskTitlePlaceholder')"
                   class="flex-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px]"
                 />
                 <select

@@ -15,7 +15,8 @@ import {
 } from 'lucide-vue-next'
 import DraggablePanel from './DraggablePanel.vue'
 import { useOfficeStore } from '@/stores/officeStore'
-import { CONNECTION_MODE_META, formatProgress } from '@/utils/format'
+import { CONNECTION_MODE_META, formatProgress, getConnectionModeLabel } from '@/utils/format'
+import { useI18n } from '@/i18n'
 
 defineProps<{
   panelId: string
@@ -23,11 +24,11 @@ defineProps<{
 }>()
 
 const store = useOfficeStore()
+const { t } = useI18n()
 
 const newScanRoot = ref('')
 const addingRoot = ref(false)
 
-// Manual add project form
 const showAddProject = ref(false)
 const projName = ref('')
 const projPath = ref('')
@@ -35,7 +36,6 @@ const projDesc = ref('')
 const projTech = ref('')
 const creatingProj = ref(false)
 
-// Inline edit project
 const editingProjectId = ref<string | null>(null)
 const editName = ref('')
 const editDesc = ref('')
@@ -47,7 +47,7 @@ async function onAddScanRoot() {
     await store.addScanRoot(newScanRoot.value.trim())
     newScanRoot.value = ''
   } catch (err) {
-    store.pushLocalToast('error', 'Add Root Failed', err instanceof Error ? err.message : 'Error')
+    store.pushLocalToast('error', t('btnAddRoot'), err instanceof Error ? err.message : 'Error')
   } finally {
     addingRoot.value = false
   }
@@ -57,7 +57,7 @@ async function onRemoveScanRoot(path: string) {
   try {
     await store.removeScanRoot(path)
   } catch (err) {
-    store.pushLocalToast('error', 'Remove Root Failed', err instanceof Error ? err.message : 'Error')
+    store.pushLocalToast('error', t('delete'), err instanceof Error ? err.message : 'Error')
   }
 }
 
@@ -80,7 +80,7 @@ async function onCreateProject() {
     projTech.value = ''
     showAddProject.value = false
   } catch (err) {
-    store.pushLocalToast('error', 'Create Project Failed', err instanceof Error ? err.message : 'Error')
+    store.pushLocalToast('error', t('btnAddManualProject'), err instanceof Error ? err.message : 'Error')
   } finally {
     creatingProj.value = false
   }
@@ -100,15 +100,14 @@ async function saveEdit(id: string) {
     })
     editingProjectId.value = null
   } catch (err) {
-    store.pushLocalToast('error', 'Update Failed', err instanceof Error ? err.message : 'Error')
+    store.pushLocalToast('error', t('save'), err instanceof Error ? err.message : 'Error')
   }
 }
 </script>
 
 <template>
   <DraggablePanel
-    title="Project Manager Office"
-    subtitle="Studio overview, local directory scanner & project administration"
+    :title="t('pmTitle')"
     :width="660"
     :initial-x="140"
     :initial-y="74"
@@ -124,23 +123,23 @@ async function saveEdit(id: string) {
       <!-- KPI Overview Row -->
       <div class="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
         <div class="rounded-xl border border-slate-200/80 bg-white/80 p-3">
-          <div class="text-[10px] font-bold tracking-wider text-slate-400 uppercase">Projects</div>
+          <div class="text-[10px] font-bold tracking-wider text-slate-400 uppercase">{{ t('kpiProjects') }}</div>
           <div class="mt-1 text-xl font-bold text-slate-900">{{ store.overview.totalProjects }}</div>
         </div>
         <div class="rounded-xl border border-slate-200/80 bg-white/80 p-3">
-          <div class="text-[10px] font-bold tracking-wider text-slate-400 uppercase">Agents Online</div>
+          <div class="text-[10px] font-bold tracking-wider text-slate-400 uppercase">{{ t('kpiAgentsOnline') }}</div>
           <div class="mt-1 text-xl font-bold text-emerald-700">
             {{ store.overview.onlineAgents }}/{{ store.overview.totalAgents }}
           </div>
         </div>
         <div class="rounded-xl border border-slate-200/80 bg-white/80 p-3">
-          <div class="text-[10px] font-bold tracking-wider text-slate-400 uppercase">In Progress</div>
+          <div class="text-[10px] font-bold tracking-wider text-slate-400 uppercase">{{ t('kpiInProgress') }}</div>
           <div class="mt-1 text-xl font-bold text-sky-700">
             {{ store.overview.tasksByStatus.in_progress ?? 0 }}
           </div>
         </div>
         <div class="rounded-xl border border-slate-200/80 bg-white/80 p-3">
-          <div class="text-[10px] font-bold tracking-wider text-slate-400 uppercase">Alerts / Errors</div>
+          <div class="text-[10px] font-bold tracking-wider text-slate-400 uppercase">{{ t('kpiAlerts') }}</div>
           <div class="mt-1 text-xl font-bold text-rose-600">
             {{ store.overview.alerts.length + store.overview.errorAgents }}
           </div>
@@ -154,7 +153,7 @@ async function saveEdit(id: string) {
       >
         <div class="flex items-center gap-1.5 font-bold text-rose-800">
           <AlertTriangle class="h-3.5 w-3.5" />
-          <span>Active Studio Alerts</span>
+          <span>{{ t('activeAlerts') }}</span>
         </div>
         <div
           v-for="al in store.overview.alerts"
@@ -168,10 +167,7 @@ async function saveEdit(id: string) {
       <!-- Scan Roots Manager -->
       <div class="rounded-xl border border-slate-200/80 bg-white/80 p-3 space-y-2.5">
         <div class="flex items-center justify-between gap-2">
-          <div>
-            <div class="font-semibold text-slate-900">Project Scanner (Local Mac + Antigravity)</div>
-            <div class="text-[11px] text-slate-500">Syncs live Antigravity projects & sessions alongside local Git/Node/Python/Swift/Rust repos</div>
-          </div>
+          <div class="font-semibold text-slate-900">{{ t('scannerTitle') }}</div>
           <button
             type="button"
             class="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-60"
@@ -179,7 +175,7 @@ async function saveEdit(id: string) {
             @click="store.scanProjects()"
           >
             <RefreshCw class="h-3.5 w-3.5" :class="store.scanning ? 'animate-spin' : ''" />
-            <span>{{ store.scanning ? 'Scanning…' : 'Scan All' }}</span>
+            <span>{{ store.scanning ? t('btnScanning') : t('btnScanAll') }}</span>
           </button>
         </div>
 
@@ -187,7 +183,7 @@ async function saveEdit(id: string) {
           <input
             v-model="newScanRoot"
             type="text"
-            placeholder="/Users/yourname/Desktop or /Users/yourname/Projects"
+            :placeholder="t('scanRootPlaceholder')"
             class="flex-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 font-mono text-[11px] outline-none focus:border-sky-400"
           />
           <button
@@ -196,12 +192,12 @@ async function saveEdit(id: string) {
             :disabled="addingRoot || !newScanRoot.trim()"
           >
             <Plus class="h-3.5 w-3.5" />
-            <span>Add Root</span>
+            <span>{{ t('btnAddRoot') }}</span>
           </button>
         </form>
 
         <div v-if="store.settings.scanRoots.length === 0" class="text-[11px] text-slate-500">
-          No scan roots configured yet. Add a local folder path above and click Rescan All.
+          {{ t('noScanRoots') }}
         </div>
 
         <div v-else class="space-y-1">
@@ -214,7 +210,7 @@ async function saveEdit(id: string) {
             <button
               type="button"
               class="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-              title="Remove scan root"
+              :title="t('delete')"
               @click="onRemoveScanRoot(root)"
             >
               <Trash2 class="h-3.5 w-3.5" />
@@ -228,7 +224,7 @@ async function saveEdit(id: string) {
         <div class="flex items-center justify-between">
           <div class="flex items-center gap-1.5 font-semibold text-slate-900">
             <FolderGit2 class="h-4 w-4 text-sky-600" />
-            <span>Registered Projects ({{ store.projects.length }})</span>
+            <span>{{ t('registeredProjects', { count: store.projects.length }) }}</span>
           </div>
           <button
             type="button"
@@ -236,7 +232,7 @@ async function saveEdit(id: string) {
             @click="showAddProject = !showAddProject"
           >
             <Plus class="h-3.5 w-3.5" />
-            <span>Add Manual Project</span>
+            <span>{{ t('btnAddManualProject') }}</span>
           </button>
         </div>
 
@@ -250,14 +246,14 @@ async function saveEdit(id: string) {
               v-model="projName"
               type="text"
               required
-              placeholder="Project Name"
+              :placeholder="t('projNamePlaceholder')"
               class="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
             />
             <input
               v-model="projPath"
               type="text"
               required
-              placeholder="/absolute/path/to/repo"
+              :placeholder="t('projPathPlaceholder')"
               class="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-[11px]"
             />
           </div>
@@ -265,13 +261,13 @@ async function saveEdit(id: string) {
             <input
               v-model="projDesc"
               type="text"
-              placeholder="Short description"
+              :placeholder="t('projDescPlaceholder')"
               class="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
             />
             <input
               v-model="projTech"
               type="text"
-              placeholder="Tech stack (comma-separated, e.g. Vue, Node)"
+              :placeholder="t('projTechPlaceholder')"
               class="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
             />
           </div>
@@ -281,21 +277,21 @@ async function saveEdit(id: string) {
               class="rounded-lg px-2.5 py-1 text-[11px] text-slate-600 hover:bg-slate-200/70"
               @click="showAddProject = false"
             >
-              Cancel
+              {{ t('cancel') }}
             </button>
             <button
               type="submit"
               class="rounded-lg bg-emerald-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-emerald-700"
               :disabled="creatingProj"
             >
-              Create Workstation
+              {{ t('btnCreateWorkstation') }}
             </button>
           </div>
         </form>
 
         <div v-if="store.projects.length === 0" class="py-5 text-center text-slate-500">
           <FolderSearch class="mx-auto mb-1.5 h-6 w-6 text-slate-300" />
-          No projects registered yet.
+          {{ t('noRegisteredProjects') }}
         </div>
 
         <div v-else class="space-y-1.5">
@@ -341,7 +337,7 @@ async function saveEdit(id: string) {
                 <button
                   type="button"
                   class="rounded-lg p-1.5 text-slate-500 hover:bg-slate-200/70 hover:text-slate-900"
-                  title="Edit project"
+                  :title="t('edit')"
                   @click="startEdit(p)"
                 >
                   <Pencil class="h-3.5 w-3.5" />
@@ -349,7 +345,7 @@ async function saveEdit(id: string) {
                 <button
                   type="button"
                   class="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                  title="Delete project"
+                  :title="t('delete')"
                   @click="store.deleteProject(p.id)"
                 >
                   <Trash2 class="h-3.5 w-3.5" />
@@ -364,7 +360,7 @@ async function saveEdit(id: string) {
       <div v-if="store.overview.adapters.length > 0" class="rounded-xl border border-slate-200/80 bg-white/80 p-3 space-y-2">
         <div class="flex items-center gap-1.5 font-semibold text-slate-900">
           <Cpu class="h-4 w-4 text-sky-600" />
-          <span>Agent Runtime Adapters (Honest Detection)</span>
+          <span>{{ t('adaptersTitle') }}</span>
         </div>
         <div class="space-y-1.5">
           <div
@@ -379,7 +375,7 @@ async function saveEdit(id: string) {
                   class="rounded px-1.5 py-0.5 text-[9px] font-bold"
                   :class="CONNECTION_MODE_META[ad.connectionMode].badgeClass"
                 >
-                  {{ CONNECTION_MODE_META[ad.connectionMode].label }}
+                  {{ getConnectionModeLabel(ad.connectionMode) }}
                 </span>
               </div>
               <div class="mt-0.5 text-[11px] text-slate-600">{{ ad.detail }}</div>
@@ -388,7 +384,7 @@ async function saveEdit(id: string) {
               class="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold"
               :class="ad.available ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-200 text-slate-600'"
             >
-              {{ ad.available ? 'Available' : 'Unavailable' }}
+              {{ ad.available ? t('adapterAvailable') : t('adapterUnavailable') }}
             </span>
           </div>
         </div>

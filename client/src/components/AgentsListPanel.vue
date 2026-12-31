@@ -4,7 +4,13 @@ import { Bot, Plus, Radar, MapPin } from 'lucide-vue-next'
 import type { AdapterType } from '@shared/types'
 import DraggablePanel from './DraggablePanel.vue'
 import { useOfficeStore } from '@/stores/officeStore'
-import { AGENT_STATUS_META, CONNECTION_MODE_META } from '@/utils/format'
+import {
+  AGENT_STATUS_META,
+  CONNECTION_MODE_META,
+  getAgentStatusLabel,
+  getConnectionModeShort,
+} from '@/utils/format'
+import { useI18n } from '@/i18n'
 
 defineProps<{
   panelId: string
@@ -16,11 +22,12 @@ const emit = defineEmits<{
 }>()
 
 const store = useOfficeStore()
+const { t } = useI18n()
 const discovering = ref(false)
 const showCreate = ref(false)
 
 const newName = ref('')
-const newRole = ref('Full-Stack Developer')
+const newRole = ref('全栈工程师')
 const newProjectId = ref('')
 const newAdapter = ref<AdapterType>('cli')
 const newColor = ref('#3b82f6')
@@ -30,7 +37,7 @@ async function onDiscover() {
   try {
     await store.discoverAgents()
   } catch (err) {
-    store.pushLocalToast('error', 'Discovery Failed', err instanceof Error ? err.message : 'Error')
+    store.pushLocalToast('error', t('btnDiscover'), err instanceof Error ? err.message : 'Error')
   } finally {
     discovering.value = false
   }
@@ -49,15 +56,14 @@ async function onCreateAgent() {
     newName.value = ''
     showCreate.value = false
   } catch (err) {
-    store.pushLocalToast('error', 'Create Agent Failed', err instanceof Error ? err.message : 'Error')
+    store.pushLocalToast('error', t('btnSpawnAgent'), err instanceof Error ? err.message : 'Error')
   }
 }
 </script>
 
 <template>
   <DraggablePanel
-    title="Studio Agents Roster"
-    subtitle="Live status, honest connection modes & agent spawning"
+    :title="t('agentsListTitle')"
     :width="560"
     :initial-x="160"
     :initial-y="80"
@@ -77,7 +83,7 @@ async function onCreateAgent() {
         @click="onDiscover"
       >
         <Radar class="h-3.5 w-3.5 text-sky-600" :class="discovering ? 'animate-spin' : ''" />
-        <span>Discover</span>
+        <span>{{ t('btnDiscover') }}</span>
       </button>
       <button
         type="button"
@@ -85,7 +91,7 @@ async function onCreateAgent() {
         @click="showCreate = !showCreate"
       >
         <Plus class="h-3.5 w-3.5" />
-        <span>Add Agent</span>
+        <span>{{ t('btnSpawnAgent') }}</span>
       </button>
     </template>
 
@@ -100,47 +106,47 @@ async function onCreateAgent() {
             v-model="newName"
             type="text"
             required
-            placeholder="Agent Name (e.g., Nova)"
+            :placeholder="t('agentNamePlaceholder')"
             class="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
           />
           <input
             v-model="newRole"
             type="text"
-            placeholder="Role"
+            :placeholder="t('agentRolePlaceholder')"
             class="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
           />
         </div>
 
         <div class="grid grid-cols-1 gap-2 sm:grid-cols-3">
           <select v-model="newProjectId" class="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs">
-            <option value="">Studio / Unassigned</option>
+            <option value="">{{ t('unassignedStudio') }}</option>
             <option v-for="p in store.projects" :key="p.id" :value="p.id">{{ p.name }}</option>
           </select>
 
           <select v-model="newAdapter" class="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs">
-            <option value="cli">CLI Adapter (Spawned Real)</option>
-            <option value="antigravity">Antigravity (Connected Real)</option>
-            <option value="simulated">Simulated Adapter</option>
+            <option value="cli">{{ t('adapterCliOption') }}</option>
+            <option value="antigravity">{{ t('adapterAgyOption') }}</option>
+            <option value="simulated">{{ t('adapterSimOption') }}</option>
           </select>
 
           <div class="flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-2 py-1">
-            <span class="text-[11px] text-slate-500">Hoodie:</span>
+            <span class="text-[11px] text-slate-500">{{ t('hoodieColor') }}</span>
             <input v-model="newColor" type="color" class="h-5 w-8 cursor-pointer border-0 bg-transparent" />
           </div>
         </div>
 
         <div class="flex justify-end gap-1.5">
           <button type="button" class="rounded-lg px-2.5 py-1 text-[11px] text-slate-600" @click="showCreate = false">
-            Cancel
+            {{ t('cancel') }}
           </button>
           <button type="submit" class="rounded-lg bg-emerald-600 px-3 py-1 text-[11px] font-semibold text-white">
-            Spawn Agent
+            {{ t('btnConfirmSpawn') }}
           </button>
         </div>
       </form>
 
       <div v-if="store.agents.length === 0" class="py-8 text-center text-slate-500">
-        No agents in the office yet.
+        {{ t('noAgentsYet') }}
       </div>
 
       <div
@@ -165,7 +171,7 @@ async function onCreateAgent() {
                 class="rounded px-1.5 py-0.2 text-[9px] font-bold"
                 :class="CONNECTION_MODE_META[ag.connectionMode].badgeClass"
               >
-                {{ CONNECTION_MODE_META[ag.connectionMode].shortLabel }}
+                {{ getConnectionModeShort(ag.connectionMode) }}
               </span>
             </div>
             <div class="truncate text-[11px] text-slate-500">
@@ -181,12 +187,12 @@ async function onCreateAgent() {
             :class="[AGENT_STATUS_META[ag.status].bg, AGENT_STATUS_META[ag.status].color]"
           >
             <span class="h-1.5 w-1.5 rounded-full" :class="AGENT_STATUS_META[ag.status].dot" />
-            {{ AGENT_STATUS_META[ag.status].label }}
+            {{ getAgentStatusLabel(ag.status) }}
           </span>
           <button
             type="button"
             class="rounded-lg bg-slate-100 p-1.5 text-slate-600 hover:bg-sky-100 hover:text-sky-700"
-            title="Teleport to agent"
+            :title="t('locate')"
             @click="emit('teleport-agent', ag.id)"
           >
             <MapPin class="h-3.5 w-3.5" />

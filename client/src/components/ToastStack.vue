@@ -6,7 +6,7 @@ const store = useOfficeStore()
 
 function onToastAction(toast: ToastItem) {
   if (toast.actionPanel) {
-    store.openPanel(toast.actionPanel)
+    store.openPanel(toast.actionPanel, toast.actionTargetId ? { targetId: toast.actionTargetId } : undefined)
   }
   store.dismissToast(toast.id)
 }

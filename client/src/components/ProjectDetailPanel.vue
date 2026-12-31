@@ -15,6 +15,7 @@ import {
   ChevronRight,
   Sparkles,
   Inbox,
+  MessageSquare,
 } from 'lucide-vue-next'
 import type { DispatchMode } from '@shared/types'
 import DraggablePanel from './DraggablePanel.vue'
@@ -25,7 +26,14 @@ import {
   TASK_STATUS_META,
   formatProgress,
   formatRelativeTime,
+  getAgentStatusLabel,
+  getConnectionModeShort,
+  getModelLabel,
+  getModelOptions,
+  getTaskStatusLabel,
+  type ModelOptionValue,
 } from '@/utils/format'
+import { useI18n } from '@/i18n'
 
 const props = defineProps<{
   panelId: string
@@ -38,6 +46,7 @@ const emit = defineEmits<{
 }>()
 
 const store = useOfficeStore()
+const { t } = useI18n()
 const refreshing = ref(false)
 const activeTab = ref<'overview' | 'tasks' | 'git' | 'activity'>('overview')
 
@@ -48,20 +57,40 @@ const projectAgents = computed(() =>
 )
 const projectTasks = computed(() =>
   store.tasks
-    .filter((t) => t.projectId === props.projectId)
+    .filter((tItem) => tItem.projectId === props.projectId)
     .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
 )
 const projectActivities = computed(() =>
   store.activities.filter((ev) => ev.projectId === props.projectId).slice(0, 20)
 )
 
-// Inline Chat-Box Composer (draft persisted in localStorage, strictly scoped to projectAgents!)
 const draftStorageKey = computed(() => `office_task_draft:${props.projectId}`)
 const draftTitle = ref('')
 const draftPrompt = ref('')
 const selectedAgentId = ref('')
 const executionMode = ref<'antigravity_session' | 'current_session_inbox'>('current_session_inbox')
 const userPickedMode = ref(false)
+const modelOptions = computed(() => getModelOptions(store.availableModels))
+const selectedModel = ref<ModelOptionValue>(
+  (() => {
+    try {
+      const saved = localStorage.getItem('office_selected_model')
+      if (saved === 'auto' || saved === 'pro' || saved === 'flash' || saved === 'flash_lite') {
+        return saved
+      }
+    } catch {
+      // ignore
+    }
+    return 'auto'
+  })()
+)
+watch(selectedModel, (val) => {
+  try {
+    localStorage.setItem('office_selected_model', val)
+  } catch {
+    // ignore
+  }
+})
 const showComposerOptions = ref(false)
 const draftCommand = ref('')
 const dispatching = ref(false)
@@ -118,7 +147,14 @@ function loadProjectDraft() {
 
 watch(
   () => props.projectId,
-  () => loadProjectDraft(),
+  () => {
+    userPickedMode.value = false
+    loadProjectDraft()
+    const preferred =
+      projectAgents.value.find((a) => a.connectionMode === 'connected_real') ?? projectAgents.value[0]
+    selectedAgentId.value = preferred?.id ?? ''
+    syncDefaultMode()
+  },
   { immediate: true }
 )
 
@@ -140,9 +176,10 @@ watch([draftTitle, draftPrompt], () => {
 watch(
   projectAgents,
   (list) => {
-    if (!list.some((a) => a.id === selectedAgentId.value)) {
-      const preferred = list.find((a) => a.connectionMode === 'connected_real') ?? list[0]
-      selectedAgentId.value = preferred?.id ?? ''
+    const current = list.find((a) => a.id === selectedAgentId.value)
+    const agy = list.find((a) => a.connectionMode === 'connected_real')
+    if (!current || (!userPickedMode.value && agy && current.connectionMode !== 'connected_real')) {
+      selectedAgentId.value = (agy ?? list[0])?.id ?? ''
     }
     syncDefaultMode()
   },
@@ -166,7 +203,7 @@ async function onSpawnAgentForProject() {
     })
     selectedAgentId.value = created.id
   } catch (err) {
-    store.pushLocalToast('error', 'Add Agent Failed', err instanceof Error ? err.message : 'Error')
+    store.pushLocalToast('error', t('addAgent'), err instanceof Error ? err.message : 'Error')
   } finally {
     spawningAgent.value = false
   }
@@ -200,6 +237,7 @@ async function onInlineDispatch() {
       agentId: selectedAgentId.value,
       priority: 'medium',
       command: draftCommand.value.trim() || null,
+      model: selectedModel.value,
       dispatchMode: effectiveMode,
       allowModifyOtherFiles: false,
       dispatchImmediately: effectiveMode !== 'current_session_inbox',
@@ -210,24 +248,29 @@ async function onInlineDispatch() {
     localStorage.removeItem(draftStorageKey.value)
 
     if (effectiveMode === 'current_session_inbox') {
-      store.pushLocalToast('info', 'Queued for Current Session', created.title || savedTitle, {
-        actionLabel: 'Open Task Board',
-        actionPanel: 'taskCenter',
+      store.pushLocalToast('info', t('toastQueuedTitle'), created.title || savedTitle, {
+        actionLabel: t('aiChatOpenBtn'),
+        actionPanel: 'aiChat',
+        actionTargetId: created.id,
       })
+      if (created.id) store.openPanel('aiChat', { targetId: created.id })
     } else if (effectiveMode === 'antigravity_session') {
-      store.pushLocalToast('success', 'Antigravity Session Launched', created.title || savedTitle, {
-        actionLabel: 'Open Task Board',
-        actionPanel: 'taskCenter',
+      store.pushLocalToast('success', t('toastAgyLaunchedTitle'), created.title || savedTitle, {
+        actionLabel: t('aiChatOpenBtn'),
+        actionPanel: 'aiChat',
+        actionTargetId: created.id,
       })
+      if (created.id) store.openPanel('aiChat', { targetId: created.id })
     } else {
-      store.pushLocalToast('success', 'Task Dispatched', created.title || savedTitle, {
-        actionLabel: 'Open Task Board',
-        actionPanel: 'taskCenter',
+      store.pushLocalToast('success', t('toastDispatchedTitle'), created.title || savedTitle, {
+        actionLabel: t('aiChatOpenBtn'),
+        actionPanel: 'aiChat',
+        actionTargetId: created.id,
       })
     }
     activeTab.value = 'tasks'
   } catch (err) {
-    store.pushLocalToast('error', 'Dispatch Failed', err instanceof Error ? err.message : 'Error')
+    store.pushLocalToast('error', t('btnDispatch'), err instanceof Error ? err.message : 'Error')
   } finally {
     dispatching.value = false
   }
@@ -238,9 +281,13 @@ async function onRefreshGit() {
   refreshing.value = true
   try {
     await store.refreshProject(project.value.id)
-    store.pushLocalToast('success', 'Project Refreshed', `Updated Git & checklist data for ${project.value.name}`)
+    store.pushLocalToast(
+      'success',
+      t('toastRefreshedTitle'),
+      t('toastRefreshedMsg', { name: project.value.name })
+    )
   } catch (err) {
-    store.pushLocalToast('error', 'Refresh Failed', err instanceof Error ? err.message : 'Error')
+    store.pushLocalToast('error', t('refresh'), err instanceof Error ? err.message : 'Error')
   } finally {
     refreshing.value = false
   }
@@ -249,7 +296,7 @@ async function onRefreshGit() {
 
 <template>
   <DraggablePanel
-    :title="project?.name ?? 'Project Workstation'"
+    :title="project?.name ?? t('projectWorkstation')"
     :subtitle="project?.path ?? ''"
     :width="560"
     :initial-x="72"
@@ -267,11 +314,10 @@ async function onRefreshGit() {
         v-if="project"
         type="button"
         class="flex items-center gap-1 rounded-lg bg-slate-100 px-2 py-1 text-[11px] font-medium text-slate-700 transition hover:bg-slate-200"
-        title="Teleport camera to this workstation"
         @click="emit('teleport-project', project.id)"
       >
         <MapPin class="h-3 w-3 text-sky-600" />
-        <span>Focus</span>
+        <span>{{ t('focus') }}</span>
       </button>
       <button
         v-if="project"
@@ -281,12 +327,12 @@ async function onRefreshGit() {
         @click="onRefreshGit"
       >
         <RefreshCw class="h-3 w-3" :class="refreshing ? 'animate-spin' : ''" />
-        <span>Refresh</span>
+        <span>{{ t('refresh') }}</span>
       </button>
     </template>
 
     <div v-if="!project" class="py-8 text-center text-xs text-slate-500">
-      Project not found or removed.
+      {{ t('projectNotFound') }}
     </div>
 
     <div v-else class="space-y-3.5 text-xs">
@@ -320,6 +366,7 @@ async function onRefreshGit() {
             <span
               class="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-bold"
               :class="project.progressStatus === 'unknown' ? 'text-slate-500' : 'text-emerald-700'"
+              :title="project.progressStatus === 'unknown' ? t('progressUnknownDesc') : t('trackedProgress')"
             >
               {{ formatProgress(project.progressPercent, project.progressStatus) }}
             </span>
@@ -355,10 +402,11 @@ async function onRefreshGit() {
                   : 'text-slate-400'
             "
             :disabled="!hasConnectedAntigravityAgent"
+            :title="hasConnectedAntigravityAgent ? t('modeAgyTooltip') : t('modeAgyDisabledTip')"
             @click="selectMode('antigravity_session')"
           >
             <Sparkles class="h-3 w-3" />
-            <span>Antigravity 新会话</span>
+            <span>{{ t('modeAgyNewSession') }}</span>
           </button>
           <button
             type="button"
@@ -368,10 +416,11 @@ async function onRefreshGit() {
                 ? 'bg-white text-indigo-700 shadow-xs'
                 : 'text-slate-600 hover:text-slate-900'
             "
+            :title="t('modeCurrentInboxTip')"
             @click="selectMode('current_session_inbox')"
           >
             <Inbox class="h-3 w-3" />
-            <span>当前会话队列</span>
+            <span>{{ t('modeCurrentInbox') }}</span>
           </button>
         </div>
 
@@ -384,7 +433,7 @@ async function onRefreshGit() {
               v-model="draftTitle"
               type="text"
               required
-              placeholder="Task Title for this project (saved on Task Board)…"
+              :placeholder="t('projectTitlePlaceholder')"
               class="w-full bg-transparent text-xs font-semibold text-slate-900 placeholder:font-normal placeholder:text-slate-400 outline-none"
             />
           </div>
@@ -393,7 +442,7 @@ async function onRefreshGit() {
             <textarea
               v-model="draftPrompt"
               rows="2"
-              placeholder="Send prompt to this project's agent… (⌘/Ctrl + Enter)"
+              :placeholder="t('projectPromptPlaceholder')"
               class="w-full resize-none bg-transparent text-xs text-slate-700 placeholder:text-slate-400 outline-none"
               @keydown="onComposerKeydown"
             />
@@ -403,7 +452,7 @@ async function onRefreshGit() {
             <input
               v-model="draftCommand"
               type="text"
-              placeholder="Optional CLI command (for Spawned CLI agents)"
+              :placeholder="t('optionalCliCmdPlaceholder')"
               class="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-mono text-[11px] outline-none focus:border-sky-400"
             />
           </div>
@@ -416,20 +465,29 @@ async function onRefreshGit() {
                 class="min-w-0 flex-1 truncate rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-800 outline-none focus:border-sky-400"
               >
                 <option v-for="a in projectAgents" :key="a.id" :value="a.id">
-                  {{ a.name }} · {{ CONNECTION_MODE_META[a.connectionMode].shortLabel }}
+                  {{ a.name }} · {{ getConnectionModeShort(a.connectionMode) }}
+                </option>
+              </select>
+              <select
+                v-model="selectedModel"
+                class="shrink-0 rounded-lg border border-slate-200 bg-white px-1.5 py-1 text-[10px] font-medium text-slate-700 outline-none focus:border-sky-400"
+                :title="t('modelSelectTip')"
+              >
+                <option v-for="opt in modelOptions" :key="opt.value" :value="opt.value">
+                  {{ opt.label }}
                 </option>
               </select>
             </div>
 
             <div v-else class="flex flex-1 items-center justify-between gap-2 rounded-lg bg-amber-50 px-2 py-1 text-[11px] text-amber-800">
-              <span>No agent in this project.</span>
+              <span>{{ t('noAgentInProject') }}</span>
               <button
                 type="button"
                 class="shrink-0 rounded-md bg-amber-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-amber-700"
                 :disabled="spawningAgent"
                 @click="onSpawnAgentForProject"
               >
-                {{ spawningAgent ? 'Adding…' : '+ Add Agent' }}
+                {{ spawningAgent ? t('adding') : t('addAgent') }}
               </button>
             </div>
 
@@ -441,7 +499,7 @@ async function onRefreshGit() {
               >
                 <ChevronDown v-if="showComposerOptions" class="h-3 w-3" />
                 <ChevronRight v-else class="h-3 w-3" />
-                <span>Options</span>
+                <span>{{ t('options') }}</span>
               </button>
 
               <button
@@ -459,10 +517,10 @@ async function onRefreshGit() {
                 <span>
                   {{
                     dispatching
-                      ? 'Sending…'
+                      ? t('btnSending')
                       : executionMode === 'current_session_inbox'
-                        ? 'Queue'
-                        : 'Dispatch'
+                        ? t('btnQueue')
+                        : t('btnDispatch')
                   }}
                 </span>
               </button>
@@ -471,7 +529,7 @@ async function onRefreshGit() {
         </form>
 
         <p v-if="isCliWithoutCommand" class="px-1 text-[10px] text-slate-500">
-          CLI Agent 需在 Options 填写命令；或切换 Antigravity 新会话 / 当前会话队列
+          {{ t('cliHint') }}
         </p>
       </div>
 
@@ -479,10 +537,10 @@ async function onRefreshGit() {
       <div class="flex items-center gap-1 rounded-xl bg-slate-200/60 p-1">
         <button
           v-for="tab in [
-            { id: 'overview', label: `Agents (${projectAgents.length})` },
-            { id: 'tasks', label: `Tasks (${projectTasks.length})` },
-            { id: 'git', label: `Git (${project.recentCommits.length})` },
-            { id: 'activity', label: 'Timeline' },
+            { id: 'overview', label: t('tabAgents', { count: projectAgents.length }) },
+            { id: 'tasks', label: t('tabTasks', { count: projectTasks.length }) },
+            { id: 'git', label: t('tabGit', { count: project.recentCommits.length }) },
+            { id: 'activity', label: t('tabTimeline') },
           ] as const"
           :key="tab.id"
           type="button"
@@ -497,7 +555,7 @@ async function onRefreshGit() {
       <!-- TAB: Agents -->
       <div v-if="activeTab === 'overview'" class="space-y-2">
         <div v-if="projectAgents.length === 0" class="rounded-xl border border-dashed border-slate-300 p-4 text-center text-slate-500">
-          No agents assigned to this project yet.
+          {{ t('noAssignedAgents') }}
         </div>
 
         <div
@@ -520,7 +578,7 @@ async function onRefreshGit() {
                   class="rounded px-1.5 py-0.5 text-[9px] font-semibold"
                   :class="CONNECTION_MODE_META[ag.connectionMode].badgeClass"
                 >
-                  {{ CONNECTION_MODE_META[ag.connectionMode].shortLabel }}
+                  {{ getConnectionModeShort(ag.connectionMode) }}
                 </span>
               </div>
               <div class="truncate text-[11px] text-slate-500">
@@ -534,7 +592,7 @@ async function onRefreshGit() {
             :class="[AGENT_STATUS_META[ag.status].bg, AGENT_STATUS_META[ag.status].color]"
           >
             <span class="h-1.5 w-1.5 rounded-full" :class="AGENT_STATUS_META[ag.status].dot" />
-            {{ AGENT_STATUS_META[ag.status].label }}
+            {{ getAgentStatusLabel(ag.status) }}
           </span>
         </div>
       </div>
@@ -542,27 +600,45 @@ async function onRefreshGit() {
       <!-- TAB: Tasks -->
       <div v-else-if="activeTab === 'tasks'" class="space-y-2">
         <div v-if="projectTasks.length === 0" class="rounded-xl border border-dashed border-slate-300 p-4 text-center text-slate-500">
-          No tasks created for this project yet. Use the prompt box above to dispatch one.
+          {{ t('noProjectTasks') }}
         </div>
 
         <div
-          v-for="t in projectTasks"
-          :key="t.id"
+          v-for="taskItem in projectTasks"
+          :key="taskItem.id"
           class="rounded-xl border border-slate-200/80 bg-white/80 p-2.5"
         >
           <div class="flex items-start justify-between gap-2">
             <div class="min-w-0">
-              <div class="font-semibold text-slate-900">{{ t.title }}</div>
-              <div v-if="t.description" class="mt-0.5 line-clamp-2 text-[11px] text-slate-500">
-                {{ t.description }}
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="font-semibold text-slate-900">{{ taskItem.title }}</span>
+                <span
+                  v-if="taskItem.model && taskItem.model !== 'auto'"
+                  class="rounded bg-slate-100 px-1.5 py-0.2 text-[9px] font-semibold text-slate-600"
+                >
+                  {{ getModelLabel(taskItem.model) }}
+                </span>
+              </div>
+              <div v-if="taskItem.description" class="mt-0.5 line-clamp-2 text-[11px] text-slate-500">
+                {{ taskItem.description }}
               </div>
             </div>
-            <span
-              class="shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold"
-              :class="TASK_STATUS_META[t.status].badgeClass"
-            >
-              {{ TASK_STATUS_META[t.status].label }}
-            </span>
+            <div class="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 rounded-lg bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700 hover:bg-indigo-100"
+                @click="store.openPanel('aiChat', { targetId: taskItem.id })"
+              >
+                <MessageSquare class="h-3 w-3" />
+                <span>{{ t('aiChatViewReply') }}</span>
+              </button>
+              <span
+                class="shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold"
+                :class="TASK_STATUS_META[taskItem.status].badgeClass"
+              >
+                {{ getTaskStatusLabel(taskItem.status) }}
+              </span>
+            </div>
           </div>
         </div>
       </div>
@@ -572,10 +648,10 @@ async function onRefreshGit() {
         <div>
           <div class="mb-1.5 flex items-center gap-1.5 font-semibold text-slate-700">
             <FileDiff class="h-3.5 w-3.5 text-amber-600" />
-            <span>Working Tree Changes ({{ project.fileChanges.length }})</span>
+            <span>{{ t('workingTreeChanges', { count: project.fileChanges.length }) }}</span>
           </div>
           <div v-if="project.fileChanges.length === 0" class="rounded-lg bg-slate-50 p-2.5 text-[11px] text-slate-500">
-            Working tree clean (or not a local Git repository).
+            {{ t('workingTreeClean') }}
           </div>
           <div v-else class="max-h-32 space-y-1 overflow-y-auto rounded-lg bg-slate-900 p-2 font-mono text-[11px] text-slate-200">
             <div v-for="(fc, i) in project.fileChanges" :key="i" class="flex items-center gap-2">
@@ -588,10 +664,10 @@ async function onRefreshGit() {
         <div>
           <div class="mb-1.5 flex items-center gap-1.5 font-semibold text-slate-700">
             <GitCommitHorizontal class="h-3.5 w-3.5 text-sky-600" />
-            <span>Recent Commits ({{ project.recentCommits.length }})</span>
+            <span>{{ t('recentCommits', { count: project.recentCommits.length }) }}</span>
           </div>
           <div v-if="project.recentCommits.length === 0" class="rounded-lg bg-slate-50 p-2.5 text-[11px] text-slate-500">
-            No commits found.
+            {{ t('noCommits') }}
           </div>
           <div v-else class="space-y-1.5">
             <div
@@ -614,7 +690,7 @@ async function onRefreshGit() {
       <!-- TAB: Activity Timeline -->
       <div v-else class="space-y-1.5">
         <div v-if="projectActivities.length === 0" class="rounded-xl border border-dashed border-slate-300 p-4 text-center text-slate-500">
-          No recorded activity yet.
+          {{ t('noActivity') }}
         </div>
         <div
           v-for="ev in projectActivities"
@@ -636,7 +712,7 @@ async function onRefreshGit() {
     <template v-if="project" #footer>
       <div class="flex items-center justify-between text-xs">
         <span class="text-[11px] text-slate-500">
-          Pod #{{ project.workstationSlot + 1 }} · Updated {{ formatRelativeTime(project.updatedAt, store.nowMs) }}
+          {{ t('podUpdated', { n: project.workstationSlot + 1, time: formatRelativeTime(project.updatedAt, store.nowMs) }) }}
         </span>
         <div class="flex items-center gap-1.5">
           <button
@@ -645,7 +721,7 @@ async function onRefreshGit() {
             @click="store.openPanel('taskCenter')"
           >
             <Kanban class="h-3.5 w-3.5 text-sky-600" />
-            <span>Task Board</span>
+            <span>{{ t('btnTaskBoard') }}</span>
           </button>
           <button
             type="button"
@@ -653,7 +729,7 @@ async function onRefreshGit() {
             @click="store.openPanel('taskDispatch', { presetProjectId: project.id })"
           >
             <Send class="h-3.5 w-3.5" />
-            <span>Full Composer</span>
+            <span>{{ t('fullComposer') }}</span>
           </button>
         </div>
       </div>

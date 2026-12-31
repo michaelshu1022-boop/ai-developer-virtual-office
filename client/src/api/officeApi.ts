@@ -10,6 +10,7 @@ import type {
   OfficeStateSnapshot,
   Project,
   Task,
+  TaskMessage,
   UpdateProjectInput,
   UpdateSettingsInput,
 } from '@shared/types'
@@ -42,8 +43,18 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
   return (await res.json()) as T
 }
 
+export interface LocalModelInfo {
+  id: string
+  label: string
+  tier: string
+  provider: string
+  available: boolean
+}
+
 export const officeApi = {
   getState: () => request<OfficeStateSnapshot>('/api/state'),
+  getModels: () =>
+    request<{ models: LocalModelInfo[]; antigravityAvailable?: boolean }>('/api/models'),
 
   // Settings
   updateSettings: (input: UpdateSettingsInput) =>
@@ -144,6 +155,21 @@ export const officeApi = {
   ) =>
     request<{ task: Task; agent: Agent | null; project: Project | null }>(
       `/api/inbox/${encodeURIComponent(taskId)}/complete`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      }
+    ),
+  getTaskMessages: (taskId: string) =>
+    request<{ messages: TaskMessage[]; task: Task }>(
+      `/api/tasks/${encodeURIComponent(taskId)}/messages`
+    ),
+  postTaskMessage: (
+    taskId: string,
+    input: { content: string; model?: string | null; mode?: 'current_session_inbox' | 'antigravity_session' }
+  ) =>
+    request<{ message: TaskMessage; task: Task }>(
+      `/api/tasks/${encodeURIComponent(taskId)}/messages`,
       {
         method: 'POST',
         body: JSON.stringify(input),

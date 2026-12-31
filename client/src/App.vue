@@ -3,6 +3,7 @@ import { onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { useOfficeStore } from '@/stores/officeStore'
 import { OfficeEngine } from '@/engine/officeEngine'
 import type { InteractableInfo, InteractableKind, ZoneId } from '@/engine/types'
+import { useI18n } from '@/i18n'
 
 import TopHudBar from '@/components/TopHudBar.vue'
 import BottomHudBar from '@/components/BottomHudBar.vue'
@@ -16,8 +17,10 @@ import TaskCenterPanel from '@/components/TaskCenterPanel.vue'
 import MeetingRoomPanel from '@/components/MeetingRoomPanel.vue'
 import AgentsListPanel from '@/components/AgentsListPanel.vue'
 import SettingsPanel from '@/components/SettingsPanel.vue'
+import AiChatModal from '@/components/AiChatModal.vue'
 
 const store = useOfficeStore()
+const { locale, t } = useI18n()
 const viewportRef = ref<HTMLElement | null>(null)
 const nearestInteractable = ref<InteractableInfo | null>(null)
 const showControlsHint = ref(localStorage.getItem('office_controls_dismissed') !== '1')
@@ -98,7 +101,26 @@ watch(
   { deep: true }
 )
 
+watch(locale, () => {
+  document.title = t('pageTitle')
+  engine?.refreshLocale({
+    projects: store.projects,
+    agents: store.agents,
+    tasks: store.tasks,
+    meetings: store.meetings,
+    overview: store.overview,
+  })
+})
+
+watch(
+  () => store.perfMode,
+  (mode) => {
+    engine?.setPerfMode(mode)
+  }
+)
+
 onMounted(async () => {
+  document.title = t('pageTitle')
   window.addEventListener('keydown', onGlobalKeyDown)
 
   if (viewportRef.value) {
@@ -111,6 +133,7 @@ onMounted(async () => {
         isPointerLocked.value = locked
       },
     })
+    engine.setPerfMode(store.perfMode)
   }
 
   await store.init()
@@ -150,7 +173,7 @@ onBeforeUnmount(() => {
     >
       <div class="h-2 w-2 rounded-full border border-white/90 bg-sky-500/80 shadow" />
       <div class="hud-glass-dark fixed top-16 left-1/2 -translate-x-1/2 rounded-xl px-3 py-1 text-[11px] font-medium text-white">
-        Mouse Look Active · Press <kbd class="mx-0.5 rounded bg-white/20 px-1.5 py-0.5 font-mono text-[10px]">Esc</kbd> to release
+        {{ t('mouseLookBanner') }} <kbd class="mx-0.5 rounded bg-white/20 px-1.5 py-0.5 font-mono text-[10px]">Esc</kbd> {{ t('mouseLookRelease') }}
       </div>
     </div>
 
@@ -240,6 +263,13 @@ onBeforeUnmount(() => {
       <SettingsPanel
         v-else-if="panel.kind === 'settings'"
         :panel-id="panel.id"
+        :z-index="panel.zIndex"
+      />
+
+      <AiChatModal
+        v-else-if="panel.kind === 'aiChat' && panel.targetId"
+        :panel-id="panel.id"
+        :task-id="panel.targetId"
         :z-index="panel.zIndex"
       />
     </template>

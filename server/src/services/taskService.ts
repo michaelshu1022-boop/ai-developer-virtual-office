@@ -8,6 +8,7 @@ import type {
   MeetingSession,
   Project,
   Task,
+  TaskMessage,
 } from '../../../shared/types.js';
 import type { OfficeDatabase } from '../db/database.js';
 import type { WsHub } from '../ws/hub.js';
@@ -152,10 +153,29 @@ export class TaskService {
       allowModifyOtherFiles: Boolean(input.allowModifyOtherFiles),
       command: input.command?.trim() || null,
       dispatchMode,
+      model: input.model?.trim() || null,
       timeoutSeconds: input.timeoutSeconds,
     });
 
     this.hub.emit('task:update', task);
+
+    // Record initial user prompt in task_messages for bidirectional chat context
+    const initialParts = [resolvedTitle];
+    if (rawDescription && rawDescription !== resolvedTitle) {
+      initialParts.push(rawDescription);
+    }
+    if (task.requirements) {
+      initialParts.push(`Requirements:\n${task.requirements}`);
+    }
+    const initialMsg = this.db.appendTaskMessage({
+      taskId: task.id,
+      projectId: task.projectId,
+      agentId: task.agentId,
+      role: 'user',
+      content: initialParts.join('\n\n'),
+      model: task.model ?? null,
+    });
+    this.hub.emit('chat:message', initialMsg);
     this.recordActivity({
       type: 'task',
       projectId: task.projectId,
@@ -420,6 +440,21 @@ export class TaskService {
     })!;
     this.hub.emit('task:update', completedTask);
 
+    const replyContent = result.success
+      ? (result.assistantReply || result.summary || 'Task completed cleanly.')
+      : result.cancelled
+        ? 'Task stopped by user.'
+        : (result.errorMessage || result.summary || 'Task failed.');
+    const assistantMsg = this.db.appendTaskMessage({
+      taskId: completedTask.id,
+      projectId: completedTask.projectId,
+      agentId: agent.id,
+      role: 'assistant',
+      content: replyContent,
+      model: completedTask.model ?? null,
+    });
+    this.hub.emit('chat:message', assistantMsg);
+
     const agentFinalStatus: Agent['status'] = result.cancelled
       ? 'waiting'
       : result.success
@@ -560,10 +595,227 @@ export class TaskService {
     return this.db.getTask(updated.id) ?? updated;
   }
 
-  // ---------------- CURRENT SESSION INBOX ----------------
+  // ---------------- CURRENT SESSION INBOX & BIDIRECTIONAL CHAT ----------------
 
   public listInboxTasks(): Task[] {
-    return this.db.listInboxTasks();
+    return this.db.listPendingInboxItems();
+  }
+
+  public getTaskMessages(taskId: string): { task: Task; messages: TaskMessage[] } | null {
+    const task = this.db.getTask(taskId);
+    if (!task) return null;
+    return {
+      task,
+      messages: this.db.listTaskMessages(taskId, 200),
+    };
+  }
+
+  public postUserFollowUpMessage(
+    taskId: string,
+    input: {
+      content: string;
+      model?: string | null;
+      mode?: 'current_session_inbox' | 'antigravity_session';
+    }
+  ): { message: TaskMessage; task: Task } | null {
+    const existing = this.db.getTask(taskId);
+    if (!existing) return null;
+    const content = input.content.trim();
+    if (!content) {
+      throw new Error('Message content cannot be empty');
+    }
+
+    const nextModel =
+      input.model !== undefined ? (input.model?.trim() || null) : (existing.model ?? null);
+    const followUpMode = input.mode ?? 'current_session_inbox';
+
+    const message = this.db.appendTaskMessage({
+      taskId: existing.id,
+      projectId: existing.projectId,
+      agentId: existing.agentId,
+      role: 'user',
+      content,
+      model: nextModel,
+    });
+    this.hub.emit('chat:message', message);
+
+    let updatedTask: Task;
+    if (followUpMode === 'antigravity_session') {
+      let targetAgent = existing.agentId ? this.db.getAgent(existing.agentId) : null;
+      if (!targetAgent || targetAgent.adapterType !== 'antigravity') {
+        const project = this.db.getProject(existing.projectId);
+        const projectAgents = (project?.agentIds ?? [])
+          .map((id) => this.db.getAgent(id))
+          .filter((a): a is Agent => a !== null);
+        targetAgent =
+          projectAgents.find(
+            (a) => a.adapterType === 'antigravity' && a.connectionMode === 'connected_real'
+          ) ??
+          projectAgents.find((a) => a.adapterType === 'antigravity') ??
+          null;
+      }
+      if (!targetAgent) {
+        throw new Error(
+          'Antigravity follow-up mode requires a connected Antigravity agent on this project.'
+        );
+      }
+      const recentMessages = this.db.listTaskMessages(existing.id, 6);
+      const historyText = [
+        'Previous conversation context (most recent messages):',
+        ...recentMessages.map((m) => `[${m.role.toUpperCase()}] ${m.content}`),
+      ].join('\n\n');
+      updatedTask = this.db.updateTask(existing.id, {
+        agentId: targetAgent.id,
+        status: 'pending',
+        dispatchMode: 'antigravity_session',
+        model: nextModel,
+        description: historyText,
+        completedAt: null,
+        errorMessage: null,
+      })!;
+      this.hub.emit('task:update', updatedTask);
+      this.dispatchTaskInBackground(updatedTask.id);
+    } else {
+      updatedTask = this.db.updateTask(existing.id, {
+        status: 'pending',
+        dispatchMode: 'current_session_inbox',
+        model: nextModel,
+        completedAt: null,
+        errorMessage: null,
+      })!;
+      this.hub.emit('task:update', updatedTask);
+      if (updatedTask.agentId) {
+        const log = this.db.appendLog({
+          agentId: updatedTask.agentId,
+          taskId: updatedTask.id,
+          level: 'system',
+          message: `User follow-up queued in Current Session Inbox: ${content.slice(0, 160)}`,
+        });
+        this.hub.emit('log:append', log);
+        const touchedAgent = this.db.updateAgent(updatedTask.agentId, {
+          lastActivityAt: new Date().toISOString(),
+        });
+        if (touchedAgent) {
+          this.hub.emit('agent:update', touchedAgent);
+        }
+      }
+      this.emitNotification('info', 'Follow-up Queued', `${updatedTask.title}: ${content.slice(0, 80)}`, {
+        projectId: updatedTask.projectId,
+        agentId: updatedTask.agentId,
+        taskId: updatedTask.id,
+      });
+    }
+
+    this.recordActivity({
+      type: 'task',
+      projectId: updatedTask.projectId,
+      agentId: updatedTask.agentId,
+      taskId: updatedTask.id,
+      title: `Follow-up sent: ${updatedTask.title}`,
+      detail: content.slice(0, 160),
+      severity: 'info',
+    });
+    this.emitProjectAndOverview(updatedTask.projectId);
+    return {
+      message,
+      task: this.db.getTask(updatedTask.id) ?? updatedTask,
+    };
+  }
+
+  public replyToInboxTask(
+    taskId: string,
+    input: { content: string; markComplete?: boolean; summary?: string; model?: string | null }
+  ): { message: TaskMessage; task: Task; agent: Agent | null; project: Project | null } | null {
+    const existing = this.db.getTask(taskId);
+    if (!existing) return null;
+    const content = input.content.trim();
+    if (!content) {
+      throw new Error('Reply content cannot be empty');
+    }
+
+    const now = new Date().toISOString();
+    const shouldComplete = input.markComplete !== false;
+    const replyModel = input.model?.trim() || existing.model || null;
+
+    const message = this.db.appendTaskMessage({
+      taskId: existing.id,
+      projectId: existing.projectId,
+      agentId: existing.agentId,
+      role: 'assistant',
+      content,
+      model: replyModel,
+    });
+    this.hub.emit('chat:message', message);
+
+    if (shouldComplete) {
+      const summary = input.summary?.trim() || content.slice(0, 400);
+      const task = this.db.updateTask(taskId, {
+        status: 'completed',
+        resultSummary: summary,
+        errorMessage: null,
+        completedAt: now,
+      })!;
+      this.hub.emit('task:update', task);
+
+      let agent: Agent | null = null;
+      if (task.agentId) {
+        agent = this.db.updateAgent(task.agentId, {
+          status: 'completed',
+          currentTaskId: null,
+          currentTaskTitle: null,
+          taskStartedAt: null,
+          lastActivityAt: now,
+        });
+        if (agent) this.hub.emit('agent:update', agent);
+        const log = this.db.appendLog({
+          agentId: task.agentId,
+          taskId: task.id,
+          level: 'system',
+          message: `AI replied and completed task: ${summary.slice(0, 200)}`,
+        });
+        this.hub.emit('log:append', log);
+      }
+
+      this.recordActivity({
+        type: 'task',
+        projectId: task.projectId,
+        agentId: task.agentId,
+        taskId: task.id,
+        title: `Task completed: ${task.title}`,
+        detail: summary.slice(0, 200),
+        severity: 'success',
+      });
+
+      this.emitNotification(
+        'success',
+        'AI Replied & Completed',
+        `${agent?.name ?? 'Current Session'}: ${task.title}`,
+        { projectId: task.projectId, agentId: task.agentId, taskId: task.id }
+      );
+
+      const project = this.db.recomputeProjectProgress(task.projectId);
+      if (project) this.hub.emit('project:update', project);
+      void this.overviewBroadcaster();
+      return { message, task, agent, project };
+    }
+
+    const task = this.db.updateTask(taskId, {
+      status: existing.status === 'pending' ? 'in_progress' : existing.status,
+      startedAt: existing.startedAt ?? now,
+    })!;
+    this.hub.emit('task:update', task);
+
+    let agent: Agent | null = null;
+    if (task.agentId) {
+      agent = this.db.updateAgent(task.agentId, {
+        lastActivityAt: now,
+      });
+      if (agent) this.hub.emit('agent:update', agent);
+    }
+
+    const project = this.db.getProject(task.projectId);
+    void this.overviewBroadcaster();
+    return { message, task, agent, project };
   }
 
   public claimInboxTask(taskId: string): { task: Task; agent: Agent | null } | null {
@@ -652,20 +904,46 @@ export class TaskService {
 
   public completeInboxTask(
     taskId: string,
-    input: { success: boolean; summary?: string; errorMessage?: string }
+    input: {
+      success: boolean;
+      summary?: string;
+      content?: string;
+      errorMessage?: string;
+      model?: string | null;
+    }
   ): { task: Task; agent: Agent | null; project: Project | null } | null {
     const existing = this.db.getTask(taskId);
     if (!existing) return null;
     const now = new Date().toISOString();
     const success = Boolean(input.success);
+    const replyText =
+      input.content?.trim() ||
+      (success
+        ? (input.summary?.trim() || 'Completed via Current Session Inbox')
+        : (input.errorMessage?.trim() || input.summary?.trim() || 'Failed in Current Session Inbox'));
 
     const task = this.db.updateTask(taskId, {
       status: success ? 'completed' : 'failed',
-      resultSummary: success ? (input.summary?.trim() || 'Completed via Current Session Inbox') : (input.summary?.trim() || null),
+      resultSummary: success ? (input.summary?.trim() || replyText.slice(0, 400)) : (input.summary?.trim() || null),
       errorMessage: success ? null : (input.errorMessage?.trim() || 'Failed in Current Session Inbox'),
       completedAt: now,
     })!;
     this.hub.emit('task:update', task);
+
+    // Ensure an assistant message exists in task_messages so the AI Reply Modal shows the outcome
+    const recentMsgs = this.db.listTaskMessages(task.id, 10);
+    const lastMsg = recentMsgs[recentMsgs.length - 1];
+    if (!lastMsg || lastMsg.role !== 'assistant' || (input.content && lastMsg.content !== input.content.trim())) {
+      const assistantMsg = this.db.appendTaskMessage({
+        taskId: task.id,
+        projectId: task.projectId,
+        agentId: task.agentId,
+        role: 'assistant',
+        content: replyText,
+        model: input.model?.trim() || task.model || null,
+      });
+      this.hub.emit('chat:message', assistantMsg);
+    }
 
     let agent: Agent | null = null;
     if (task.agentId) {

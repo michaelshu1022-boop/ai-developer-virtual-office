@@ -1038,3 +1038,255 @@ test('Current Session Inbox lifecycle: stays pending -> GET /api/inbox -> claim 
   }
 });
 
+test('Model selection, task_messages persistence, bidirectional follow-up chat, /api/inbox/:id/reply, and WS chat:message broadcast', async () => {
+  const prevAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
+  const prevToken = process.env.ANTIGRAVITY_CSRF_TOKEN;
+  const prevPoll = process.env.ANTIGRAVITY_POLL_INTERVAL_MS;
+  const prevIdleConfirm = process.env.ANTIGRAVITY_IDLE_CONFIRM_MS;
+
+  const workDir = createTempDir('office-chat-test-');
+  let capturedCreateModel: string | null = null;
+  let pollCalls = 0;
+
+  const mockServer = createServer((req, res) => {
+    let bodyText = '';
+    req.on('data', (chunk) => {
+      bodyText += chunk;
+    });
+    req.on('end', () => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (req.url?.endsWith('/CreateConversation')) {
+        try {
+          const parsed = JSON.parse(bodyText) as { model?: string };
+          capturedCreateModel = parsed.model ?? null;
+        } catch {
+          capturedCreateModel = null;
+        }
+        res.end(
+          JSON.stringify({
+            conversation: {
+              conversationId: 'conv-model-pro-1',
+              state: { runState: 'RUN_STATE_RUNNING', summary: 'Starting with pro' },
+            },
+          })
+        );
+      } else if (req.url?.endsWith('/GetConversation')) {
+        pollCalls++;
+        res.end(
+          JSON.stringify({
+            conversationId: 'conv-model-pro-1',
+            state: {
+              runState: pollCalls >= 2 ? 'RUN_STATE_IDLE' : 'RUN_STATE_RUNNING',
+              summary: 'Pro model analysis complete.',
+              updateTime: '2026-12-31T14:40:00Z',
+            },
+          })
+        );
+      } else {
+        res.end(JSON.stringify({ conversations: [] }));
+      }
+    });
+  });
+
+  await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', () => resolve()));
+  const addr = mockServer.address();
+  assert.ok(addr && typeof addr === 'object');
+
+  process.env.ANTIGRAVITY_LS_ADDRESS = `127.0.0.1:${addr.port}`;
+  process.env.ANTIGRAVITY_CSRF_TOKEN = 'chat-test-token';
+  process.env.ANTIGRAVITY_POLL_INTERVAL_MS = '50';
+  process.env.ANTIGRAVITY_IDLE_CONFIRM_MS = '200';
+
+  const { app, office } = await createApp({
+    dbPath: ':memory:',
+    skipInitialScan: true,
+    disablePolling: true,
+  });
+
+  const listenAddr = await app.listen({ port: 0, host: '127.0.0.1' });
+  const wsUrl = listenAddr.replace(/^http/, 'ws') + '/ws';
+  const events: WsEvent[] = [];
+  const ws = new WebSocket(wsUrl);
+  await new Promise<void>((resolve, reject) => {
+    ws.addEventListener('open', () => resolve(), { once: true });
+    ws.addEventListener('error', (err) => reject(err), { once: true });
+  });
+  ws.addEventListener('message', (ev) => {
+    try {
+      events.push(JSON.parse(String(ev.data)) as WsEvent);
+    } catch {
+      // ignore
+    }
+  });
+
+  try {
+    const projRes = await app.inject({
+      method: 'POST',
+      url: '/api/projects',
+      payload: { name: 'Chat Studio', path: workDir },
+    });
+    const project = projRes.json() as { id: string; agentIds: string[] };
+
+    const agAgent = office.db.createAgent({
+      name: 'AGY Chat Lead',
+      role: 'Antigravity Agent',
+      projectId: project.id,
+      adapterType: 'antigravity',
+      connectionMode: 'connected_real',
+      sessionId: 'conv-ag-chat-lead',
+      workDir,
+    });
+
+    // 1. Dispatch Antigravity task with model: 'pro' -> verify forwarded to CreateConversation + messages persisted
+    const agTaskRes = await app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      payload: {
+        title: 'Design API rate limiter',
+        description: 'Recommend sliding window vs token bucket',
+        projectId: project.id,
+        agentId: agAgent.id,
+        dispatchMode: 'antigravity_session',
+        model: 'pro',
+      },
+    });
+    assert.equal(agTaskRes.statusCode, 201);
+    const agTask = (agTaskRes.json() as { task: { id: string; model: string | null } }).task;
+    assert.equal(agTask.model, 'pro');
+
+    await office.tasks.waitForTask(agTask.id);
+    assert.equal(capturedCreateModel, 'pro');
+
+    const msgsRes = await app.inject({ method: 'GET', url: `/api/tasks/${agTask.id}/messages` });
+    assert.equal(msgsRes.statusCode, 200);
+    const msgsBody = msgsRes.json() as {
+      messages: Array<{ role: string; content: string; model: string | null }>;
+    };
+    assert.equal(msgsBody.messages.length, 2);
+    assert.equal(msgsBody.messages[0].role, 'user');
+    assert.ok(msgsBody.messages[0].content.includes('Design API rate limiter'));
+    assert.equal(msgsBody.messages[1].role, 'assistant');
+    assert.ok(msgsBody.messages[1].content.includes('Pro model analysis complete.'));
+
+    // 2. Post contextual follow-up message -> re-queues into current_session_inbox + broadcasts chat:message
+    const followUpRes = await app.inject({
+      method: 'POST',
+      url: `/api/tasks/${agTask.id}/messages`,
+      payload: {
+        content: 'Can you also include Redis Lua script pseudocode?',
+        model: 'flash',
+      },
+    });
+    assert.equal(followUpRes.statusCode, 201);
+    const followUp = followUpRes.json() as {
+      message: { id: string; role: string; content: string; model: string | null };
+      task: { status: string; dispatchMode: string; model: string | null };
+    };
+    assert.equal(followUp.message.role, 'user');
+    assert.equal(followUp.message.model, 'flash');
+    assert.equal(followUp.task.status, 'pending');
+    assert.equal(followUp.task.dispatchMode, 'current_session_inbox');
+    assert.equal(followUp.task.model, 'flash');
+
+    // Should appear in GET /api/inbox immediately
+    const inboxRes = (await app.inject({ method: 'GET', url: '/api/inbox' })).json() as {
+      tasks: Array<{ id: string }>;
+    };
+    assert.ok(inboxRes.tasks.some((t) => t.id === agTask.id));
+
+    // 3. Reply via POST /api/inbox/:taskId/reply (markComplete: true) -> appends assistant message + completes
+    const replyRes = await app.inject({
+      method: 'POST',
+      url: `/api/inbox/${agTask.id}/reply`,
+      payload: {
+        content: 'Here is the atomic Redis Lua sliding window implementation.',
+        markComplete: true,
+        model: 'flash',
+      },
+    });
+    assert.equal(replyRes.statusCode, 201);
+    const replied = replyRes.json() as {
+      message: { role: string; content: string };
+      task: { status: string; resultSummary: string | null };
+      agent: { status: string };
+    };
+    assert.equal(replied.message.role, 'assistant');
+    assert.equal(replied.task.status, 'completed');
+    assert.equal(replied.agent.status, 'completed');
+
+    const finalMsgs = (
+      await app.inject({ method: 'GET', url: `/api/tasks/${agTask.id}/messages` })
+    ).json() as { messages: Array<{ role: string; content: string }> };
+    assert.equal(finalMsgs.messages.length, 4);
+    assert.equal(finalMsgs.messages[2].role, 'user');
+    assert.equal(finalMsgs.messages[3].role, 'assistant');
+
+    // Verify WS broadcast chat:message events for both user follow-up and assistant reply
+    await new Promise((r) => setTimeout(r, 100));
+    assert.ok(
+      events.some(
+        (e) =>
+          e.type === 'chat:message' &&
+          e.payload.role === 'user' &&
+          e.payload.content.includes('Redis Lua script')
+      )
+    );
+    assert.ok(
+      events.some(
+        (e) =>
+          e.type === 'chat:message' &&
+          e.payload.role === 'assistant' &&
+          e.payload.content.includes('atomic Redis Lua')
+      )
+    );
+
+    // 4. Verify GET /api/models returns honest local Antigravity models + logLocations
+    const modelsRes = await app.inject({ method: 'GET', url: '/api/models' });
+    assert.equal(modelsRes.statusCode, 200);
+    const modelsBody = modelsRes.json() as {
+      antigravityAvailable: boolean;
+      models: Array<{ id: string; tier: string; provider: string; available: boolean }>;
+      logLocations: { dbPath: string; devLogPath: string };
+    };
+    assert.equal(modelsBody.antigravityAvailable, true);
+    assert.deepEqual(
+      modelsBody.models.map((m) => m.id),
+      ['auto', 'pro', 'flash', 'flash_lite']
+    );
+    assert.ok(modelsBody.logLocations.dbPath);
+
+    // 5. Follow-up with mode: 'antigravity_session' + model: 'auto' omits model in CreateConversation & includes context
+    capturedCreateModel = 'SENTINEL';
+    pollCalls = 0;
+    const agFollowUpRes = await app.inject({
+      method: 'POST',
+      url: `/api/tasks/${agTask.id}/messages`,
+      payload: {
+        content: 'Continue autonomously in Antigravity with default model',
+        model: 'auto',
+        mode: 'antigravity_session',
+      },
+    });
+    assert.equal(agFollowUpRes.statusCode, 201);
+    const agFollowUpBody = agFollowUpRes.json() as { task: { description: string; dispatchMode: string } };
+    assert.equal(agFollowUpBody.task.dispatchMode, 'antigravity_session');
+    assert.ok(agFollowUpBody.task.description.includes('Previous conversation context'));
+    assert.ok(agFollowUpBody.task.description.includes('Continue autonomously in Antigravity'));
+    await office.tasks.waitForTask(agTask.id);
+    assert.equal(capturedCreateModel, null, 'model: "auto" should omit model field in CreateConversation');
+  } finally {
+    ws.close();
+    await app.close();
+    await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+    rmSync(workDir, { recursive: true, force: true });
+    if (prevAddr !== undefined) process.env.ANTIGRAVITY_LS_ADDRESS = prevAddr;
+    else delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    if (prevToken !== undefined) process.env.ANTIGRAVITY_CSRF_TOKEN = prevToken;
+    else delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+    if (prevPoll !== undefined) process.env.ANTIGRAVITY_POLL_INTERVAL_MS = prevPoll;
+    else delete process.env.ANTIGRAVITY_POLL_INTERVAL_MS;
+    if (prevIdleConfirm !== undefined) process.env.ANTIGRAVITY_IDLE_CONFIRM_MS = prevIdleConfirm;
+    else delete process.env.ANTIGRAVITY_IDLE_CONFIRM_MS;
+  }
+});
+
